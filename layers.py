@@ -3,6 +3,8 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -28,15 +30,38 @@ class LayerManager(QObject):
         super().__init__()
         self.layers = {}
         self.active_layer_name = "0"
-        # 初期レイヤー
         self.add_layer("0", QColor("red"))
         self.add_layer("注釈", QColor("blue"))
-        self.add_layer("寸法・引出し", QColor("darkGreen"))
 
     def add_layer(self, name, color=QColor("black")):
-        if name not in self.layers:
+        if name and name not in self.layers:
             self.layers[name] = Layer(name, color=color)
             self.layer_changed.emit()
+            return True
+        return False
+
+    def remove_layer(self, name):
+        """レイヤーの削除（最低1つは維持）"""
+        if len(self.layers) <= 1:
+            return False
+        if name in self.layers:
+            del self.layers[name]
+            if self.active_layer_name == name:
+                self.active_layer_name = list(self.layers.keys())[0]
+            self.layer_changed.emit()
+            return True
+        return False
+
+    def rename_layer(self, old_name, new_name):
+        if old_name in self.layers and new_name and new_name not in self.layers:
+            layer = self.layers.pop(old_name)
+            layer.name = new_name
+            self.layers[new_name] = layer
+            if self.active_layer_name == old_name:
+                self.active_layer_name = new_name
+            self.layer_changed.emit()
+            return True
+        return False
 
     def set_active_layer(self, name):
         if name in self.layers:
@@ -44,11 +69,12 @@ class LayerManager(QObject):
             self.active_layer_changed.emit(name)
 
     def get_active_layer(self):
-        return self.layers.get(self.active_layer_name, self.layers.get("0"))
+        return self.layers.get(
+            self.active_layer_name, list(self.layers.values())[0]
+        )
 
 
 class LayerDockWidget(QWidget):
-    """AutoCADスタイルのレイヤー管理パネル"""
 
     def __init__(self, layer_manager, scene, parent=None):
         super().__init__(parent)
@@ -59,7 +85,7 @@ class LayerDockWidget(QWidget):
 
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(
-            ["アクティブ", "表示", "ロック", "レイヤー名"]
+            ["選択", "表示", "ロック", "レイヤー名"]
         )
         self.table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeToContents
@@ -69,14 +95,25 @@ class LayerDockWidget(QWidget):
         )
         layout.addWidget(self.table)
 
+        # レイヤー増減ボタン群
         btn_layout = QHBoxLayout()
-        self.add_btn = QPushButton("＋ 新規レイヤー")
+        self.add_btn = QPushButton("＋ 追加")
         self.add_btn.clicked.connect(self.add_new_layer)
+
+        self.del_btn = QPushButton("－ 削除")
+        self.del_btn.clicked.connect(self.delete_selected_layer)
+
+        self.rename_btn = QPushButton("名前変更")
+        self.rename_btn.clicked.connect(self.rename_selected_layer)
+
         btn_layout.addWidget(self.add_btn)
+        btn_layout.addWidget(self.del_btn)
+        btn_layout.addWidget(self.rename_btn)
         layout.addLayout(btn_layout)
 
         self.layer_manager.layer_changed.connect(self.refresh_table)
         self.table.itemChanged.connect(self.on_item_changed)
+        self.table.cellClicked.connect(self.on_cell_clicked)
         self.refresh_table()
 
     def refresh_table(self):
@@ -87,18 +124,17 @@ class LayerDockWidget(QWidget):
             row = self.table.rowCount()
             self.table.insertRow(row)
 
-            # アクティブ選択ラジオ風
-            act_item = QTableWidgetItem("★" if name == self.layer_manager.active_layer_name else "")
+            act_item = QTableWidgetItem(
+                "★" if name == self.layer_manager.active_layer_name else ""
+            )
             act_item.setTextAlignment(Qt.AlignCenter)
             act_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
 
-            # 表示チェックボックス
             vis_item = QTableWidgetItem()
             vis_item.setCheckState(
                 Qt.Checked if layer.visible else Qt.Unchecked
             )
 
-            # ロックチェックボックス
             lock_item = QTableWidgetItem()
             lock_item.setCheckState(
                 Qt.Checked if layer.locked else Qt.Unchecked
@@ -114,6 +150,12 @@ class LayerDockWidget(QWidget):
 
         self.table.blockSignals(False)
 
+    def on_cell_clicked(self, row, col):
+        if col == 0:
+            name = self.table.item(row, 3).text()
+            self.layer_manager.set_active_layer(name)
+            self.refresh_table()
+
     def on_item_changed(self, item):
         row = item.row()
         name = self.table.item(row, 3).text()
@@ -128,19 +170,52 @@ class LayerDockWidget(QWidget):
         elif col == 2:
             layer.locked = item.checkState() == Qt.Checked
 
-        # キャンバス上のオブジェクトの表示・ロックを反映
         self.scene.update_layer_visibility_and_lock(
             name, layer.visible, layer.locked
         )
 
-    def mousePressEvent(self, event):
-        super().mousePressEvent(event)
-
     def add_new_layer(self):
-        from PySide6.QtWidgets import QInputDialog
-
         name, ok = QInputDialog.getText(
             self, "新規レイヤー", "レイヤー名を入力:"
         )
         if ok and name.strip():
-            self.layer_manager.add_layer(name.strip())
+            if not self.layer_manager.add_layer(name.strip()):
+                QMessageBox.warning(
+                    self, "エラー", "同名のレイヤーが存在します。"
+                )
+
+    def delete_selected_layer(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        name = self.table.item(row, 3).text()
+
+        if len(self.layer_manager.layers) <= 1:
+            QMessageBox.warning(
+                self, "警告", "レイヤーは最低1つ必要です。"
+            )
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "削除確認",
+            f"レイヤー「{name}」を削除しますか？",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self.layer_manager.remove_layer(name)
+
+    def rename_selected_layer(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        old_name = self.table.item(row, 3).text()
+
+        new_name, ok = QInputDialog.getText(
+            self,
+            "レイヤー名変更",
+            "新しいレイヤー名を入力:",
+            text=old_name,
+        )
+        if ok and new_name.strip():
+            self.layer_manager.rename_layer(old_name, new_name.strip())

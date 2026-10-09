@@ -1,12 +1,12 @@
 import os
-import shutil
 import sqlite3
 from datetime import datetime
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QImage, QPainter
 import pymupdf
 
 
 def get_app_dir():
-    """実行環境の基準ディレクトリを取得（USB対応）"""
     import sys
 
     if getattr(sys, "frozen", False):
@@ -15,7 +15,7 @@ def get_app_dir():
 
 
 class StorageManager:
-    """PDF保存、SQLiteプロジェクト保存、自動バックアップの一括管理"""
+    """PDF保存・エクスポート・自動バックアップ管理"""
 
     def __init__(self):
         self.base_dir = get_app_dir()
@@ -27,7 +27,6 @@ class StorageManager:
         self._init_sqlite()
 
     def _init_sqlite(self):
-        """ポータブルSQLiteの初期化"""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         cursor.execute(
@@ -42,13 +41,14 @@ class StorageManager:
         conn.close()
 
     def create_auto_backup(self, pdf_handler):
-        """指定タイミングでの自動バックアップ保存"""
+        """定期自動バックアップ"""
         if not pdf_handler or not pdf_handler.is_open():
             return None
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_filename = f"autosave_{timestamp}.pdf"
-        backup_path = os.path.join(self.backup_dir, backup_filename)
+        backup_path = os.path.join(
+            self.backup_dir, f"autosave_{timestamp}.pdf"
+        )
 
         try:
             pdf_handler.doc.save(
@@ -59,42 +59,63 @@ class StorageManager:
             print("Auto Backup Error:", e)
             return None
 
-    def export_pdf_with_annotations(self, pdf_handler, scene, output_path):
-        """背景PDFとキャンバス上の描画注釈を高画質で単一PDFにエクスポート保存"""
-        if not pdf_handler.is_open():
+    def export_pdf_with_annotations(
+        self, pdf_handler, scene, current_page_idx, output_path
+    ):
+        """元PDFのテキスト・ベクトル構造・全ページを保持し、注釈のみを透明合成して保存"""
+        if not pdf_handler or not pdf_handler.is_open():
             return False
 
+        pdf_item = None
         try:
-            # 1. 現在のシーン全体を画像（PNG）として作成
+            # 1. 背景PDFレンダリング画像（ZValue == -1）を一時的に非表示化
+            for item in scene.items():
+                if item.zValue() == -1:
+                    pdf_item = item
+                    break
+
+            if pdf_item:
+                pdf_item.setVisible(False)
+
             scene_rect = scene.sceneRect()
-            img_w, img_h = int(scene_rect.width()), int(scene_rect.height())
+            img_w = int(scene_rect.width())
+            img_h = int(scene_rect.height())
 
-            from PySide6.QtCore import QRectF
-            from PySide6.QtGui import QImage, QPainter
+            if img_w <= 0 or img_h <= 0:
+                if pdf_item:
+                    pdf_item.setVisible(True)
+                return False
 
+            # 2. 注釈のみを透明背景（ARGB32）にレンダー
             image = QImage(img_w, img_h, QImage.Format_ARGB32)
-            image.fill(0)  # 透明背景
+            image.fill(Qt.transparent)
 
             painter = QPainter(image)
             scene.render(painter, QRectF(0, 0, img_w, img_h), scene_rect)
             painter.end()
 
-            temp_img_path = os.path.join(self.data_dir, "temp_annotation.png")
-            image.save(temp_img_path)
+            # 背景PDFを再表示に戻す
+            if pdf_item:
+                pdf_item.setVisible(True)
 
-            # 2. PyMuPDFでPDFへ注釈画像を重ねて出力
+            temp_img_path = os.path.join(self.data_dir, "temp_annotations.png")
+            image.save(temp_img_path, "PNG")
+
+            # 3. 元のPDFドキュメントを開き、現在のページの上に透明注釈画像をオーバーレイ合成
             doc = pymupdf.open(pdf_handler.file_path)
-            page = doc[pdf_handler.current_page_idx]
-
-            rect = pymupdf.Rect(0, 0, page.rect.width, page.rect.height)
-            page.insert_image(rect, filename=temp_img_path)
+            if 0 <= current_page_idx < len(doc):
+                page = doc[current_page_idx]
+                page.insert_image(page.rect, filename=temp_img_path)
 
             doc.save(output_path, incremental=False, deflate=True)
             doc.close()
 
             if os.path.exists(temp_img_path):
                 os.remove(temp_img_path)
+
             return True
         except Exception as e:
             print("Export PDF Error:", e)
+            if pdf_item:
+                pdf_item.setVisible(True)
             return False
