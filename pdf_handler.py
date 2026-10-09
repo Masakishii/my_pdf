@@ -1,3 +1,5 @@
+import os
+import shutil
 import pymupdf
 from PySide6.QtGui import QImage, QPixmap
 
@@ -53,9 +55,43 @@ class PdfHandler:
         return True
 
     def save_pdf(self, save_path=None):
-        """PDF構造の更新内容（結合・削除等）を保存"""
+        """安全なアトミック保存（上書きエラーを防止）"""
         if not self.doc:
             return False
-        path_to_save = save_path if save_path else self.file_path
-        self.doc.save(path_to_save, incremental=False, encryption=False)
-        return True
+
+        target_path = save_path if save_path else self.file_path
+        if not target_path:
+            return False
+
+        # 同一ファイルへの上書き保存の場合
+        if (
+            self.file_path
+            and os.path.abspath(target_path) == os.path.abspath(self.file_path)
+        ):
+            temp_path = target_path + ".tmp"
+            try:
+                # 一時ファイルに完全保存
+                self.doc.save(
+                    temp_path, incremental=False, deflate=True, garbage=3
+                )
+                self.doc.close()
+                # ファイルを置き換えて開き直す
+                shutil.move(temp_path, target_path)
+                self.doc = pymupdf.open(target_path)
+                self.file_path = target_path
+                return True
+            except Exception as e:
+                print("Save Error:", e)
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+                self.doc = pymupdf.open(target_path)
+                return False
+        else:
+            try:
+                self.doc.save(
+                    target_path, incremental=False, deflate=True, garbage=3
+                )
+                return True
+            except Exception as e:
+                print("Save As Error:", e)
+                return False
