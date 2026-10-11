@@ -1,3 +1,4 @@
+import os
 import sys
 from PySide6.QtCore import QPoint, QRectF, QTimer, Qt
 from PySide6.QtGui import (
@@ -5,6 +6,7 @@ from PySide6.QtGui import (
     QActionGroup,
     QColor,
     QKeySequence,
+    QPixmap,
     QTextCursor,
     QUndoStack,
 )
@@ -13,6 +15,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
     QDockWidget,
     QDoubleSpinBox,
     QFileDialog,
@@ -39,6 +42,7 @@ from canvas import PdfDrawingScene, ResizablePixmapItem
 from layers import LayerDockWidget, LayerManager
 from pdf_handler import PdfHandler
 from print_handler import PrintHandler
+from stamp_manager import StampManagerDialog
 from storage import StorageManager
 
 
@@ -128,7 +132,7 @@ class CommandLineWidget(QWidget):
 
         self.cmd_input = QLineEdit()
         self.cmd_input.setPlaceholderText(
-            "コマンドを入力 (例: line, rect, circle, pan, zoom)..."
+            "コマンドを入力 (例: line, rect, marker, pan, zoom)..."
         )
         self.cmd_input.setStyleSheet(
             "QLineEdit { background-color: #252526; color: #ffffff; "
@@ -164,6 +168,7 @@ class CommandLineWidget(QWidget):
             "triangle": "triangle",
             "polygon": "polygon",
             "polyline": "polyline",
+            "marker": "marker",
             "arrow": "arrow",
             "leader": "leader",
             "cloud": "cloud",
@@ -187,6 +192,8 @@ class CommandLineWidget(QWidget):
             self.main_window.undo_stack.undo()
         elif cmd_lower in ["redo"]:
             self.main_window.undo_stack.redo()
+        elif cmd_lower in ["delete", "del"]:
+            self.main_window.delete_selected_items()
         else:
             self.append_log(f"不明なコマンドです: '{cmd}'")
 
@@ -195,7 +202,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("PDF Canvas Tool (3-Tier Toolbar Edition)")
+        self.setWindowTitle("PDF Canvas Tool (Marker & Delete Included)")
         self.resize(1650, 950)
 
         self.pdf_handler = PdfHandler()
@@ -220,18 +227,83 @@ class MainWindow(QMainWindow):
         self._create_toolbars()
         self._create_docks()
 
+    def delete_selected_items(self):
+        """選択されたオブジェクト（スタンプ含む）を一括消去"""
+        selected = self.scene.selectedItems()
+        if not selected:
+            QMessageBox.information(
+                self, "情報", "削除するスタンプや図形を選択してください。"
+            )
+            return
+        for item in selected:
+            self.scene.removeItem(item)
+        self.log_cmd("選択要素を削除しました")
+
+    def on_auto_save(self):
+        if self.pdf_handler.is_open():
+            path = self.storage_manager.create_auto_backup(self.pdf_handler)
+            if path:
+                self.log_cmd(f"自動バックアップ作成: {path}")
+
     def on_selection_changed(self):
         selected = self.scene.selectedItems()
         for item in selected:
             if isinstance(item, ResizablePixmapItem):
-                self.img_ratio_spin.blockSignals(True)
-                self.img_ratio_spin.setValue(int(item.scale_ratio))
-                self.img_ratio_spin.blockSignals(False)
+                if hasattr(self, "img_ratio_spin"):
+                    self.img_ratio_spin.blockSignals(True)
+                    self.img_ratio_spin.setValue(int(item.scale_ratio))
+                    self.img_ratio_spin.blockSignals(False)
                 break
 
     def log_cmd(self, message):
         if hasattr(self, "cmd_widget"):
             self.cmd_widget.append_log(message)
+
+    def open_stamp_manager(self):
+        stamp_dir = os.path.join(self.storage_manager.data_dir, "stamps")
+        dlg = StampManagerDialog(stamp_dir, self)
+
+        if dlg.exec() == QDialog.Accepted and dlg.selected_stamp_path:
+            pixmap = QPixmap(dlg.selected_stamp_path)
+            if not pixmap.isNull():
+                item = ResizablePixmapItem(pixmap)
+                item.setPos(self.view.mapToScene(self.view.rect().center()))
+                self.scene.apply_layer_to_item(item)
+                self.scene.add_undo_command(item, "カスタムスタンプ挿入")
+                self.log_cmd(
+                    f"スタンプ配置: {os.path.basename(dlg.selected_stamp_path)}"
+                )
+
+    def register_selected_as_stamp(self):
+        if not self.scene.selectedItems():
+            QMessageBox.warning(
+                self,
+                "警告",
+                "スタンプ化したい図形や文字をまずキャンバス上で選択してください。",
+            )
+            return
+
+        name, ok = QInputDialog.getText(
+            self,
+            "カスタムスタンプ登録",
+            "作成するスタンプの名称を入力してください:",
+        )
+        if ok and name.strip():
+            stamp_dir = os.path.join(self.storage_manager.data_dir, "stamps")
+            os.makedirs(stamp_dir, exist_ok=True)
+            save_path = os.path.join(stamp_dir, f"{name.strip()}.png")
+
+            if self.scene.export_selected_to_stamp(save_path):
+                QMessageBox.information(
+                    self,
+                    "完了",
+                    f"カスタムスタンプ「{name.strip()}」を登録しました！",
+                )
+                self.log_cmd(f"カスタムスタンプ登録: {name.strip()}")
+            else:
+                QMessageBox.critical(
+                    self, "エラー", "スタンプの生成に失敗しました。"
+                )
 
     def _create_actions(self):
         self.open_act = QAction("開く...", self)
@@ -264,12 +336,26 @@ class MainWindow(QMainWindow):
         self.exit_act.setShortcut("Ctrl+Q")
         self.exit_act.triggered.connect(self.close)
 
+        # 削除・スタンプアクション
+        self.delete_item_act = QAction("選択削除", self)
+        self.delete_item_act.setShortcut(QKeySequence.Delete)
+        self.delete_item_act.triggered.connect(self.delete_selected_items)
+
+        self.stamp_manager_act = QAction("スタンプ一覧", self)
+        self.stamp_manager_act.triggered.connect(self.open_stamp_manager)
+
+        self.register_stamp_act = QAction("選択物をスタンプ化", self)
+        self.register_stamp_act.triggered.connect(
+            self.register_selected_as_stamp
+        )
+
         self.mode_group = QActionGroup(self)
         modes = [
             ("選択・移動", "select"),
             ("手のひら", "pan"),
             ("長さ測定", "measure_length"),
             ("面積測定", "measure_area"),
+            ("マーカー", "marker"),
             ("テキスト", "text"),
             ("四角", "rect"),
             ("丸", "ellipse"),
@@ -281,7 +367,7 @@ class MainWindow(QMainWindow):
             ("矢印", "arrow"),
             ("引出し線", "leader"),
             ("雲マーク", "cloud"),
-            ("スタンプ", "stamp"),
+            ("簡易スタンプ", "stamp"),
             ("画像挿入", "image"),
         ]
 
@@ -322,11 +408,11 @@ class MainWindow(QMainWindow):
         edit_menu = menu_bar.addMenu("編集(&E)")
         edit_menu.addAction(self.undo_act)
         edit_menu.addAction(self.redo_act)
+        edit_menu.addSeparator()
+        edit_menu.addAction(self.delete_item_act)
 
     def _create_toolbars(self):
-        # ==========================================
-        # 1段目: メイン・ページ移動・ズーム・基本モード
-        # ==========================================
+        # 1段目: メインツールバー（選択削除ボタンを追加）
         toolbar1 = QToolBar("メインツールバー")
         self.addToolBar(Qt.TopToolBarArea, toolbar1)
 
@@ -357,23 +443,22 @@ class MainWindow(QMainWindow):
         toolbar1.addWidget(self.zoom_reset_btn)
         toolbar1.addSeparator()
 
-        # 基本選択・移動系アクション
         for key in ["select", "pan", "measure_length", "measure_area"]:
             if key in self.mode_actions:
                 toolbar1.addAction(self.mode_actions[key])
 
         toolbar1.addSeparator()
+        toolbar1.addAction(self.delete_item_act)
         toolbar1.addAction(self.undo_act)
         toolbar1.addAction(self.redo_act)
 
-        # ==========================================
-        # 2段目: 描画ツールバー (「テキスト」から右側)
-        # ==========================================
+        # 2段目: 描画ツールバー（マーカーボタン含む）
         self.addToolBarBreak(Qt.TopToolBarArea)
         draw_toolbar = QToolBar("描画ツールバー")
         self.addToolBar(Qt.TopToolBarArea, draw_toolbar)
 
         draw_mode_keys = [
+            "marker",
             "text",
             "rect",
             "ellipse",
@@ -392,9 +477,11 @@ class MainWindow(QMainWindow):
             if key in self.mode_actions:
                 draw_toolbar.addAction(self.mode_actions[key])
 
-        # ==========================================
-        # 3段目: スタイル属性 (「レイヤー：」から右側)
-        # ==========================================
+        draw_toolbar.addSeparator()
+        draw_toolbar.addAction(self.stamp_manager_act)
+        draw_toolbar.addAction(self.register_stamp_act)
+
+        # 3段目: スタイル属性
         self.addToolBarBreak(Qt.TopToolBarArea)
         style_toolbar = QToolBar("文字・線種スタイル")
         self.addToolBar(Qt.TopToolBarArea, style_toolbar)
@@ -451,7 +538,7 @@ class MainWindow(QMainWindow):
 
         style_toolbar.addSeparator()
 
-        style_toolbar.addWidget(QLabel(" 線色: "))
+        style_toolbar.addWidget(QLabel(" 線色/マーカー色: "))
         self.pen_color_btn = QPushButton(" ■ ")
         self.pen_color_btn.setStyleSheet("color: red;")
         self.pen_color_btn.clicked.connect(self.choose_pen_color)
@@ -509,12 +596,21 @@ class MainWindow(QMainWindow):
         f_m.addRow("実寸法:", self.scale_val_spin)
         layout.addWidget(measure_box)
 
-        stamp_box = QGroupBox("スタンプ / 画像コントロール")
+        stamp_box = QGroupBox("簡易スタンプ / 画像コントロール")
         f0 = QFormLayout(stamp_box)
 
         self.stamp_combo = QComboBox()
         self.stamp_combo.addItems(
-            ["APPROVED", "マル秘", "承認", "検印", "＋ 新規スタンプ追加..."]
+            [
+                "承認 {date}",
+                "検印 {date}",
+                "受付 {datetime}",
+                "APPROVED {date}",
+                "マル秘",
+                "{YYYY/MM/DD}",
+                "{YYYY-MM-DD HH:mm}",
+                "＋ 新規スタンプ追加...",
+            ]
         )
         self.stamp_combo.currentIndexChanged.connect(self.on_stamp_changed)
 
@@ -524,8 +620,8 @@ class MainWindow(QMainWindow):
         self.img_ratio_spin.setSuffix(" %")
         self.img_ratio_spin.valueChanged.connect(self.on_image_ratio_changed)
 
-        f0.addRow("スタンプ文字:", self.stamp_combo)
-        f0.addRow("選択画像倍率:", self.img_ratio_spin)
+        f0.addRow("簡易文字:", self.stamp_combo)
+        f0.addRow("画像倍率:", self.img_ratio_spin)
         layout.addWidget(stamp_box)
 
         arrow_box = QGroupBox("矢印プロパティ")
@@ -603,7 +699,6 @@ class MainWindow(QMainWindow):
         scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
         cad_dock.setWidget(scroll_area)
-        self.addDockWidget(Qt.RightDockWidgetArea, cad_dock)
 
         layer_dock = QDockWidget("レイヤー管理", self)
         layer_dock.setAllowedAreas(
@@ -613,7 +708,12 @@ class MainWindow(QMainWindow):
             self.layer_manager, self.scene, self
         )
         layer_dock.setWidget(self.layer_dock_widget)
+
+        self.addDockWidget(Qt.RightDockWidgetArea, cad_dock)
         self.addDockWidget(Qt.RightDockWidgetArea, layer_dock)
+
+        self.tabifyDockWidget(cad_dock, layer_dock)
+        cad_dock.raise_()
 
     def on_scale_changed(self):
         self.scene.scale_manager.pixels = float(self.scale_px_spin.value())
@@ -718,12 +818,6 @@ class MainWindow(QMainWindow):
         )
 
         self.scene.update_selected_items_style()
-
-    def on_auto_save(self):
-        if self.pdf_handler.is_open():
-            path = self.storage_manager.create_auto_backup(self.pdf_handler)
-            if path:
-                self.log_cmd(f"自動バックアップ作成: {path}")
 
     def set_drawing_mode(self, mode):
         self.scene.set_mode(mode)

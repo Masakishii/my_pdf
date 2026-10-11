@@ -1,9 +1,11 @@
 import math
+from datetime import datetime
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -26,6 +28,17 @@ from PySide6.QtWidgets import (
 
 from commands import AddItemCommand
 from measurement import MeasurementTool, ScaleManager
+
+
+def resolve_stamp_text(text: str) -> str:
+    """スタンプ文字列内のプレースホルダー（{date}等）を現在日時に置換"""
+    now = datetime.now()
+    text = text.replace("{date}", now.strftime("%Y/%m/%d"))
+    text = text.replace("{time}", now.strftime("%H:%M"))
+    text = text.replace("{datetime}", now.strftime("%Y/%m/%d %H:%M"))
+    text = text.replace("{YYYY/MM/DD}", now.strftime("%Y/%m/%d"))
+    text = text.replace("{YYYY-MM-DD}", now.strftime("%Y-%m-%d"))
+    return text
 
 
 class EditableTextItem(QGraphicsTextItem):
@@ -95,6 +108,9 @@ class PdfDrawingScene(QGraphicsScene):
         self.temp_item = None
 
         self.polyline_points = []
+        self.marker_path = None
+        self.marker_width = 18
+        self.marker_alpha = 110  # 半透明度 (0-255)
 
         self.pen_color = QColor("red")
         self.pen_width = 2
@@ -120,9 +136,8 @@ class PdfDrawingScene(QGraphicsScene):
         self.hatch_angle = 45
         self.hatch_spacing = 10
 
-        self.stamp_type = "APPROVED"
+        self.stamp_type = "APPROVED {date}"
 
-        # 測定ツールの組み込み
         self.scale_manager = ScaleManager(
             pixels=100.0, unit_value=1.0, unit_name="m"
         )
@@ -135,8 +150,39 @@ class PdfDrawingScene(QGraphicsScene):
 
         self.selectionChanged.connect(self.update_selected_items_style)
 
+    def export_selected_to_stamp(self, save_path):
+        """選択されているオブジェクト群を透明背景スタンプ画像として保存"""
+        selected = self.selectedItems()
+        if not selected:
+            return False
+
+        bounding_rect = QRectF()
+        for item in selected:
+            bounding_rect = bounding_rect.united(item.sceneBoundingRect())
+
+        bounding_rect.adjust(-10, -10, 10, 10)
+
+        w = int(bounding_rect.width())
+        h = int(bounding_rect.height())
+
+        if w <= 0 or h <= 0:
+            return False
+
+        image = QImage(w, h, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+
+        painter = QPainter(image)
+        self.render(
+            painter,
+            target=QRectF(0, 0, w, h),
+            source=bounding_rect,
+        )
+        painter.end()
+
+        image.save(save_path, "PNG")
+        return True
+
     def apply_layer_to_item(self, item):
-        """アクティブレイヤーの属性をアイテムに反映"""
         active_layer = self.layer_manager.get_active_layer()
         item._layer_name = active_layer.name
         item.setVisible(active_layer.visible)
@@ -155,7 +201,6 @@ class PdfDrawingScene(QGraphicsScene):
             item.setHandlesChildEvents(True)
 
     def add_undo_command(self, item, name):
-        """Undoコマンド追加ヘルパー"""
         command = AddItemCommand(self, item, name)
         self.undo_stack.push(command)
 
@@ -269,18 +314,51 @@ class PdfDrawingScene(QGraphicsScene):
                 item.setDefaultTextColor(self.text_color)
 
     def keyPressEvent(self, event):
+        # 選択要素の削除（Delete / Backspace）
+        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            selected = self.selectedItems()
+            for item in selected:
+                self.removeItem(item)
+            return
+
         if event.key() == Qt.Key_Escape:
             if self.mode == "polyline":
                 self._finish_polyline(cancelled=True)
                 return
+            elif self.mode == "marker":
+                if self.temp_item:
+                    self.removeItem(self.temp_item)
+                    self.temp_item = None
+                self.marker_path = None
+                return
+
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event):
         pos = event.scenePos()
 
-        # 測定ツールのイベントハンドリング
         if self.measurement_tool.handle_press(self.mode, pos, event):
             return
+
+        # マーカー（蛍光ペン）フリーハンド開始
+        if self.mode == "marker":
+            if event.button() == Qt.LeftButton:
+                self.marker_path = QPainterPath(pos)
+                self.temp_item = QGraphicsPathItem()
+
+                m_color = QColor(self.pen_color)
+                m_color.setAlpha(self.marker_alpha)
+                pen = QPen(
+                    m_color,
+                    self.marker_width,
+                    Qt.SolidLine,
+                    Qt.RoundCap,
+                    Qt.RoundJoin,
+                )
+
+                self.temp_item.setPen(pen)
+                self.addItem(self.temp_item)
+                return
 
         if self.mode == "polyline":
             if event.button() == Qt.RightButton:
@@ -390,8 +468,13 @@ class PdfDrawingScene(QGraphicsScene):
     def mouseMoveEvent(self, event):
         curr = event.scenePos()
 
-        # 測定ツールの移動ハンドリング
         if self.measurement_tool.handle_move(self.mode, curr):
+            return
+
+        # マーカーフリーハンド追従
+        if self.mode == "marker" and self.marker_path and self.temp_item:
+            self.marker_path.lineTo(curr)
+            self.temp_item.setPath(self.marker_path)
             return
 
         if self.mode == "polyline" and self.polyline_points:
@@ -447,10 +530,32 @@ class PdfDrawingScene(QGraphicsScene):
         super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
-        # 測定ツールのリリースハンドリング
         if self.measurement_tool.handle_release(
             self.mode, event.scenePos(), event
         ):
+            return
+
+        # マーカー確定
+        if self.mode == "marker" and self.temp_item and self.marker_path:
+            m_color = QColor(self.pen_color)
+            m_color.setAlpha(self.marker_alpha)
+            pen = QPen(
+                m_color,
+                self.marker_width,
+                Qt.SolidLine,
+                Qt.RoundCap,
+                Qt.RoundJoin,
+            )
+
+            final_item = QGraphicsPathItem(self.marker_path)
+            final_item.setPen(pen)
+
+            self.removeItem(self.temp_item)
+            self.temp_item = None
+            self.marker_path = None
+
+            self.apply_layer_to_item(final_item)
+            self.add_undo_command(final_item, "マーカー描画")
             return
 
         if self.mode == "polyline":
@@ -752,7 +857,9 @@ class PdfDrawingScene(QGraphicsScene):
     def _create_stamp_item(self, pos, stamp_type, color):
         group = QGraphicsItemGroup()
 
-        text_item = EditableTextItem(stamp_type)
+        display_text = resolve_stamp_text(stamp_type)
+
+        text_item = EditableTextItem(display_text)
         font = QFont(self.font_family, 16, QFont.Bold)
         text_item.setFont(font)
         text_item.setDefaultTextColor(color)
