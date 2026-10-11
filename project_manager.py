@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from canvas import EditableTextItem, ResizablePixmapItem
+from table_editor import CustomTableGraphicsItem
 
 
 class ProjectManager:
@@ -23,8 +24,13 @@ class ProjectManager:
         data = {"pdf_path": current_pdf_path, "items": []}
 
         for item in scene.items():
+            # 背景のPDF画像（Z=-1）は保存対象外
             if item.zValue() == -1 and isinstance(item, QGraphicsPixmapItem):
                 continue
+            # スナップ用のピンクのガイドラインは保存対象外
+            if getattr(item, "_is_guide", False):
+                continue
+            # トップレベルのアイテムのみ処理（グループの子要素はスキップ）
             if item.parentItem() is not None:
                 continue
 
@@ -75,6 +81,23 @@ class ProjectManager:
                 "italic": font.italic(),
             }
             d["color"] = item.defaultTextColor().name(QColor.HexArgb)
+            return d
+
+        # 注意: CustomTableGraphicsItem は QGraphicsItemGroup を継承しているため、
+        # 通常の group の判定より先に判定する必要があります。
+        elif isinstance(item, CustomTableGraphicsItem):
+            d["type"] = "custom_table"
+            d["table_data"] = item.table_data
+            d["cell_w"] = item.cell_w
+            d["cell_h"] = item.cell_h
+            d["pen"] = ProjectManager._serialize_pen(item.pen)
+            d["font"] = {
+                "family": item.font.family(),
+                "size": item.font.pointSize(),
+                "bold": item.font.bold(),
+                "italic": item.font.italic(),
+            }
+            d["color"] = item.text_color.name(QColor.HexArgb)
             return d
 
         elif isinstance(item, QGraphicsLineItem):
@@ -143,6 +166,23 @@ class ProjectManager:
             item.setFont(font)
             item.setDefaultTextColor(QColor(d["color"]))
 
+        elif t == "custom_table":
+            pen = ProjectManager._deserialize_pen(d["pen"])
+            f = d["font"]
+            font = QFont(f["family"], f["size"])
+            font.setBold(f["bold"])
+            font.setItalic(f["italic"])
+            color = QColor(d["color"])
+
+            item = CustomTableGraphicsItem(
+                table_data=d["table_data"],
+                cell_w=d.get("cell_w", 100),
+                cell_h=d.get("cell_h", 30),
+                pen=pen,
+                font=font,
+                text_color=color,
+            )
+
         elif t == "line":
             l = d["line"]
             item = QGraphicsLineItem(l[0], l[1], l[2], l[3])
@@ -201,7 +241,9 @@ class ProjectManager:
                 | QGraphicsItem.ItemSendsGeometryChanges
             )
             if isinstance(item, QGraphicsItemGroup):
-                item.setHandlesChildEvents(True)
+                # 表アイテム（CustomTableGraphicsItem）以外は、子要素のイベントを遮断する（グループとして扱う）
+                if not isinstance(item, CustomTableGraphicsItem):
+                    item.setHandlesChildEvents(True)
 
         return item
 
@@ -247,7 +289,9 @@ class ProjectManager:
         elements = []
         for i in range(path.elementCount()):
             elem = path.elementAt(i)
-            elements.append({"type": int(elem.type.value), "x": elem.x, "y": elem.y})
+            elements.append(
+                {"type": int(elem.type.value), "x": elem.x, "y": elem.y}
+            )
         return elements
 
     @staticmethod
