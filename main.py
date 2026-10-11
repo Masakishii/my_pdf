@@ -45,6 +45,9 @@ from print_handler import PrintHandler
 from stamp_manager import StampManagerDialog
 from storage import StorageManager
 
+from cad_converter import CadConverter
+from project_manager import ProjectManager
+
 
 class ZoomableGraphicsView(QGraphicsView):
 
@@ -82,7 +85,7 @@ class ZoomableGraphicsView(QGraphicsView):
     def mousePressEvent(self, event):
         if event.button() == Qt.MiddleButton:
             self._is_panning = True
-            self._pan_start_pos = event.pos()
+            self._pan_start_pos = event.position().toPoint()
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
             return
@@ -90,8 +93,9 @@ class ZoomableGraphicsView(QGraphicsView):
 
     def mouseMoveEvent(self, event):
         if self._is_panning:
-            delta = event.pos() - self._pan_start_pos
-            self._pan_start_pos = event.pos()
+            curr_pos = event.position().toPoint()
+            delta = curr_pos - self._pan_start_pos
+            self._pan_start_pos = curr_pos
             self.horizontalScrollBar().setValue(
                 self.horizontalScrollBar().value() - delta.x()
             )
@@ -158,30 +162,16 @@ class CommandLineWidget(QWidget):
         cmd_lower = cmd.lower()
 
         command_map = {
-            "select": "select",
-            "pan": "pan",
-            "line": "line",
-            "rect": "rect",
-            "rectangle": "rect",
-            "circle": "ellipse",
-            "ellipse": "ellipse",
-            "triangle": "triangle",
-            "polygon": "polygon",
-            "polyline": "polyline",
-            "marker": "marker",
-            "arrow": "arrow",
-            "leader": "leader",
-            "cloud": "cloud",
-            "stamp": "stamp",
-            "text": "text",
-            "image": "image",
-            "length": "measure_length",
-            "area": "measure_area",
+            "select": "select", "pan": "pan", "line": "line", "rect": "rect",
+            "rectangle": "rect", "circle": "ellipse", "ellipse": "ellipse",
+            "triangle": "triangle", "polygon": "polygon", "polyline": "polyline",
+            "marker": "marker", "arrow": "arrow", "leader": "leader",
+            "cloud": "cloud", "stamp": "stamp", "text": "text", "image": "image",
+            "length": "measure_length", "area": "measure_area",
         }
 
         if cmd_lower in command_map:
-            mode_key = command_map[cmd_lower]
-            self.main_window.set_drawing_mode(mode_key)
+            self.main_window.set_drawing_mode(command_map[cmd_lower])
         elif cmd_lower in ["zoom reset", "100%"]:
             self.main_window.reset_zoom()
         elif cmd_lower in ["save"]:
@@ -194,6 +184,10 @@ class CommandLineWidget(QWidget):
             self.main_window.undo_stack.redo()
         elif cmd_lower in ["delete", "del"]:
             self.main_window.delete_selected_items()
+        elif cmd_lower in ["group", "g"]:
+            self.main_window.group_items()
+        elif cmd_lower in ["ungroup", "ug"]:
+            self.main_window.ungroup_items()
         else:
             self.append_log(f"不明なコマンドです: '{cmd}'")
 
@@ -202,13 +196,15 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("PDF Canvas Tool (Marker & Delete Included)")
+        self.setWindowTitle("PDF Canvas Tool (Group & Dynamic Stamp Edition)")
         self.resize(1650, 950)
 
         self.pdf_handler = PdfHandler()
         self.storage_manager = StorageManager()
         self.layer_manager = LayerManager()
+        
         self.current_page = 0
+        self.current_pdf_path = None
 
         self.undo_stack = QUndoStack(self)
         self.scene = PdfDrawingScene(self.undo_stack, self.layer_manager)
@@ -227,13 +223,23 @@ class MainWindow(QMainWindow):
         self._create_toolbars()
         self._create_docks()
 
+    def group_items(self):
+        """グループ化"""
+        group = self.scene.group_selected_items()
+        if group:
+            self.log_cmd("オブジェクトをグループ化しました")
+        else:
+            QMessageBox.information(self, "グループ化", "2つ以上のオブジェクトを選択してください。")
+
+    def ungroup_items(self):
+        """グループ解除"""
+        self.scene.ungroup_selected_items()
+        self.log_cmd("グループ化を解除しました")
+
     def delete_selected_items(self):
-        """選択されたオブジェクト（スタンプ含む）を一括消去"""
         selected = self.scene.selectedItems()
         if not selected:
-            QMessageBox.information(
-                self, "情報", "削除するスタンプや図形を選択してください。"
-            )
+            QMessageBox.information(self, "情報", "削除する図形を選択してください。")
             return
         for item in selected:
             self.scene.removeItem(item)
@@ -248,11 +254,13 @@ class MainWindow(QMainWindow):
     def on_selection_changed(self):
         selected = self.scene.selectedItems()
         for item in selected:
-            if isinstance(item, ResizablePixmapItem):
-                if hasattr(self, "img_ratio_spin"):
-                    self.img_ratio_spin.blockSignals(True)
+            if hasattr(self, "img_ratio_spin"):
+                self.img_ratio_spin.blockSignals(True)
+                if isinstance(item, ResizablePixmapItem):
                     self.img_ratio_spin.setValue(int(item.scale_ratio))
-                    self.img_ratio_spin.blockSignals(False)
+                else:
+                    self.img_ratio_spin.setValue(int(item.scale() * 100))
+                self.img_ratio_spin.blockSignals(False)
                 break
 
     def log_cmd(self, message):
@@ -270,48 +278,41 @@ class MainWindow(QMainWindow):
                 item.setPos(self.view.mapToScene(self.view.rect().center()))
                 self.scene.apply_layer_to_item(item)
                 self.scene.add_undo_command(item, "カスタムスタンプ挿入")
-                self.log_cmd(
-                    f"スタンプ配置: {os.path.basename(dlg.selected_stamp_path)}"
-                )
+                self.log_cmd(f"スタンプ配置: {os.path.basename(dlg.selected_stamp_path)}")
 
     def register_selected_as_stamp(self):
         if not self.scene.selectedItems():
-            QMessageBox.warning(
-                self,
-                "警告",
-                "スタンプ化したい図形や文字をまずキャンバス上で選択してください。",
-            )
+            QMessageBox.warning(self, "警告", "スタンプ化したい図形や文字をキャンバス上で選択してください。")
             return
 
-        name, ok = QInputDialog.getText(
-            self,
-            "カスタムスタンプ登録",
-            "作成するスタンプの名称を入力してください:",
-        )
+        name, ok = QInputDialog.getText(self, "カスタムスタンプ登録", "スタンプの名称を入力:")
         if ok and name.strip():
             stamp_dir = os.path.join(self.storage_manager.data_dir, "stamps")
             os.makedirs(stamp_dir, exist_ok=True)
             save_path = os.path.join(stamp_dir, f"{name.strip()}.png")
 
             if self.scene.export_selected_to_stamp(save_path):
-                QMessageBox.information(
-                    self,
-                    "完了",
-                    f"カスタムスタンプ「{name.strip()}」を登録しました！",
-                )
-                self.log_cmd(f"カスタムスタンプ登録: {name.strip()}")
+                QMessageBox.information(self, "完了", f"スタンプ「{name.strip()}」を登録しました！")
+                self.log_cmd(f"スタンプ登録: {name.strip()}")
             else:
-                QMessageBox.critical(
-                    self, "エラー", "スタンプの生成に失敗しました。"
-                )
+                QMessageBox.critical(self, "エラー", "スタンプ生成に失敗しました。")
 
     def _create_actions(self):
-        self.open_act = QAction("開く...", self)
+        self.open_proj_act = QAction("プロジェクトを開く (.mypdf)...", self)
+        self.open_proj_act.triggered.connect(self.open_project)
+
+        self.save_proj_act = QAction("プロジェクトを保存 (.mypdf)", self)
+        self.save_proj_act.setShortcut("Ctrl+S")
+        self.save_proj_act.triggered.connect(self.save_project)
+
+        self.import_cad_act = QAction("CADファイル (DXF) をインポート...", self)
+        self.import_cad_act.triggered.connect(self.import_cad)
+
+        self.open_act = QAction("PDFを開く...", self)
         self.open_act.setShortcut(QKeySequence.Open)
         self.open_act.triggered.connect(self.open_pdf)
 
-        self.save_act = QAction("保存 (PDFエクスポート)", self)
-        self.save_act.setShortcut(QKeySequence.Save)
+        self.save_act = QAction("PDFエクスポート (画像焼付け)", self)
         self.save_act.triggered.connect(self.save_pdf)
 
         self.save_as_act = QAction("名前を付けて保存...", self)
@@ -336,7 +337,15 @@ class MainWindow(QMainWindow):
         self.exit_act.setShortcut("Ctrl+Q")
         self.exit_act.triggered.connect(self.close)
 
-        # 削除・スタンプアクション
+        # グループ化アクション
+        self.group_act = QAction("グループ化", self)
+        self.group_act.setShortcut("Ctrl+G")
+        self.group_act.triggered.connect(self.group_items)
+
+        self.ungroup_act = QAction("グループ解除", self)
+        self.ungroup_act.setShortcut("Ctrl+Shift+G")
+        self.ungroup_act.triggered.connect(self.ungroup_items)
+
         self.delete_item_act = QAction("選択削除", self)
         self.delete_item_act.setShortcut(QKeySequence.Delete)
         self.delete_item_act.triggered.connect(self.delete_selected_items)
@@ -345,39 +354,23 @@ class MainWindow(QMainWindow):
         self.stamp_manager_act.triggered.connect(self.open_stamp_manager)
 
         self.register_stamp_act = QAction("選択物をスタンプ化", self)
-        self.register_stamp_act.triggered.connect(
-            self.register_selected_as_stamp
-        )
+        self.register_stamp_act.triggered.connect(self.register_selected_as_stamp)
 
         self.mode_group = QActionGroup(self)
         modes = [
-            ("選択・移動", "select"),
-            ("手のひら", "pan"),
-            ("長さ測定", "measure_length"),
-            ("面積測定", "measure_area"),
-            ("マーカー", "marker"),
-            ("テキスト", "text"),
-            ("四角", "rect"),
-            ("丸", "ellipse"),
-            ("三角", "triangle"),
-            ("多角形", "polygon"),
-            ("直線", "line"),
-            ("破線", "dash_line"),
-            ("連続線", "polyline"),
-            ("矢印", "arrow"),
-            ("引出し線", "leader"),
-            ("雲マーク", "cloud"),
-            ("簡易スタンプ", "stamp"),
-            ("画像挿入", "image"),
+            ("選択・移動", "select"), ("手のひら", "pan"), ("長さ測定", "measure_length"),
+            ("面積測定", "measure_area"), ("マーカー", "marker"), ("テキスト", "text"),
+            ("四角", "rect"), ("丸", "ellipse"), ("三角", "triangle"),
+            ("多角形", "polygon"), ("直線", "line"), ("破線", "dash_line"),
+            ("連続線", "polyline"), ("矢印", "arrow"), ("引出し線", "leader"),
+            ("雲マーク", "cloud"), ("簡易スタンプ", "stamp"), ("画像挿入", "image"),
         ]
 
         self.mode_actions = {}
         for label, mode_key in modes:
             act = QAction(label, self)
             act.setCheckable(True)
-            act.triggered.connect(
-                lambda checked, m=mode_key: self.set_drawing_mode(m)
-            )
+            act.triggered.connect(lambda checked, m=mode_key: self.set_drawing_mode(m))
             self.mode_group.addAction(act)
             self.mode_actions[mode_key] = act
 
@@ -393,7 +386,11 @@ class MainWindow(QMainWindow):
         menu_bar = self.menuBar()
 
         file_menu = menu_bar.addMenu("ファイル(&F)")
+        file_menu.addAction(self.open_proj_act)
+        file_menu.addAction(self.save_proj_act)
+        file_menu.addSeparator()
         file_menu.addAction(self.open_act)
+        file_menu.addAction(self.import_cad_act)
         file_menu.addAction(self.save_act)
         file_menu.addAction(self.save_as_act)
         file_menu.addSeparator()
@@ -409,13 +406,18 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self.undo_act)
         edit_menu.addAction(self.redo_act)
         edit_menu.addSeparator()
+        edit_menu.addAction(self.group_act)
+        edit_menu.addAction(self.ungroup_act)
+        edit_menu.addSeparator()
         edit_menu.addAction(self.delete_item_act)
 
     def _create_toolbars(self):
-        # 1段目: メインツールバー（選択削除ボタンを追加）
         toolbar1 = QToolBar("メインツールバー")
         self.addToolBar(Qt.TopToolBarArea, toolbar1)
 
+        toolbar1.addAction(self.save_proj_act)
+        toolbar1.addAction(self.open_proj_act)
+        toolbar1.addSeparator()
         toolbar1.addAction(self.open_act)
         toolbar1.addAction(self.save_act)
         toolbar1.addSeparator()
@@ -448,30 +450,19 @@ class MainWindow(QMainWindow):
                 toolbar1.addAction(self.mode_actions[key])
 
         toolbar1.addSeparator()
+        toolbar1.addAction(self.group_act)
+        toolbar1.addAction(self.ungroup_act)
         toolbar1.addAction(self.delete_item_act)
         toolbar1.addAction(self.undo_act)
         toolbar1.addAction(self.redo_act)
 
-        # 2段目: 描画ツールバー（マーカーボタン含む）
         self.addToolBarBreak(Qt.TopToolBarArea)
         draw_toolbar = QToolBar("描画ツールバー")
         self.addToolBar(Qt.TopToolBarArea, draw_toolbar)
 
         draw_mode_keys = [
-            "marker",
-            "text",
-            "rect",
-            "ellipse",
-            "triangle",
-            "polygon",
-            "line",
-            "dash_line",
-            "polyline",
-            "arrow",
-            "leader",
-            "cloud",
-            "stamp",
-            "image",
+            "marker", "text", "rect", "ellipse", "triangle", "polygon", "line",
+            "dash_line", "polyline", "arrow", "leader", "cloud", "stamp", "image",
         ]
         for key in draw_mode_keys:
             if key in self.mode_actions:
@@ -481,7 +472,6 @@ class MainWindow(QMainWindow):
         draw_toolbar.addAction(self.stamp_manager_act)
         draw_toolbar.addAction(self.register_stamp_act)
 
-        # 3段目: スタイル属性
         self.addToolBarBreak(Qt.TopToolBarArea)
         style_toolbar = QToolBar("文字・線種スタイル")
         self.addToolBar(Qt.TopToolBarArea, style_toolbar)
@@ -490,9 +480,7 @@ class MainWindow(QMainWindow):
         self.layer_combo = QComboBox()
         self.update_layer_combo()
         self.layer_manager.layer_changed.connect(self.update_layer_combo)
-        self.layer_combo.currentTextChanged.connect(
-            self.layer_manager.set_active_layer
-        )
+        self.layer_combo.currentTextChanged.connect(self.layer_manager.set_active_layer)
         style_toolbar.addWidget(self.layer_combo)
 
         style_toolbar.addSeparator()
@@ -559,27 +547,20 @@ class MainWindow(QMainWindow):
 
     def _create_docks(self):
         cmd_dock = QDockWidget("コマンドライン", self)
-        cmd_dock.setAllowedAreas(
-            Qt.BottomDockWidgetArea | Qt.TopDockWidgetArea
-        )
-        cmd_dock.setFeatures(
-            QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
-        )
+        cmd_dock.setAllowedAreas(Qt.BottomDockWidgetArea | Qt.TopDockWidgetArea)
+        cmd_dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
         self.cmd_widget = CommandLineWidget(self, cmd_dock)
         cmd_dock.setWidget(self.cmd_widget)
         self.addDockWidget(Qt.BottomDockWidgetArea, cmd_dock)
 
-        cad_dock = QDockWidget("CAD・計測詳細設定", self)
-        cad_dock.setAllowedAreas(
-            Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea
-        )
-
+        cad_dock = QDockWidget("CAD・詳細プロパティ設定", self)
+        cad_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
         dock_contents = QWidget()
         layout = QVBoxLayout(dock_contents)
 
+        # 1. 計測プロパティ
         measure_box = QGroupBox("計測プロパティ・スケール設定")
         f_m = QFormLayout(measure_box)
-
         self.scale_px_spin = QSpinBox()
         self.scale_px_spin.setRange(1, 10000)
         self.scale_px_spin.setValue(100)
@@ -596,97 +577,87 @@ class MainWindow(QMainWindow):
         f_m.addRow("実寸法:", self.scale_val_spin)
         layout.addWidget(measure_box)
 
-        stamp_box = QGroupBox("簡易スタンプ / 画像コントロール")
+        # 2. スタンプ / 画像 / グループ コントロール
+        stamp_box = QGroupBox("スタンプ / 画像 / グループ等")
         f0 = QFormLayout(stamp_box)
-
         self.stamp_combo = QComboBox()
-        self.stamp_combo.addItems(
-            [
-                "承認 {date}",
-                "検印 {date}",
-                "受付 {datetime}",
-                "APPROVED {date}",
-                "マル秘",
-                "{YYYY/MM/DD}",
-                "{YYYY-MM-DD HH:mm}",
-                "＋ 新規スタンプ追加...",
-            ]
-        )
+        self.stamp_combo.addItems([
+            "承認 {date}", "検印 {date}", "受付 {datetime}", "APPROVED {date}",
+            "マル秘", "{YYYY/MM/DD}", "{YYYY-MM-DD HH:mm}", "＋ 新規スタンプ追加..."
+        ])
         self.stamp_combo.currentIndexChanged.connect(self.on_stamp_changed)
-
         self.img_ratio_spin = QSpinBox()
         self.img_ratio_spin.setRange(10, 500)
         self.img_ratio_spin.setValue(100)
         self.img_ratio_spin.setSuffix(" %")
         self.img_ratio_spin.valueChanged.connect(self.on_image_ratio_changed)
-
         f0.addRow("簡易文字:", self.stamp_combo)
-        f0.addRow("画像倍率:", self.img_ratio_spin)
+        f0.addRow("選択要素倍率:", self.img_ratio_spin)
         layout.addWidget(stamp_box)
 
+        # 3. 矢印プロパティ
         arrow_box = QGroupBox("矢印プロパティ")
         f1 = QFormLayout(arrow_box)
         self.arrow_size_spin = QSpinBox()
         self.arrow_size_spin.setRange(5, 50)
         self.arrow_size_spin.setValue(14)
         self.arrow_size_spin.valueChanged.connect(self.on_style_changed)
-
         self.start_arrow_combo = QComboBox()
-        self.start_arrow_combo.addItems(
-            ["なし", "V字 (Open)", "黒塗り (Filled)", "黒丸 (Dot)", "Tick (斜線)"]
-        )
+        self.start_arrow_combo.addItems(["なし", "V字 (Open)", "黒塗り (Filled)", "黒丸 (Dot)", "Tick (斜線)"])
         self.start_arrow_combo.currentIndexChanged.connect(self.on_style_changed)
-
         self.end_arrow_combo = QComboBox()
-        self.end_arrow_combo.addItems(
-            ["なし", "V字 (Open)", "黒塗り (Filled)", "黒丸 (Dot)", "Tick (斜線)"]
-        )
+        self.end_arrow_combo.addItems(["なし", "V字 (Open)", "黒塗り (Filled)", "黒丸 (Dot)", "Tick (斜線)"])
         self.end_arrow_combo.setCurrentIndex(2)
         self.end_arrow_combo.currentIndexChanged.connect(self.on_style_changed)
-
         f1.addRow("矢印サイズ:", self.arrow_size_spin)
         f1.addRow("始点形状:", self.start_arrow_combo)
         f1.addRow("終点形状:", self.end_arrow_combo)
         layout.addWidget(arrow_box)
 
+        # 4. 多角形プロパティ
+        poly_box = QGroupBox("多角形プロパティ")
+        f4 = QFormLayout(poly_box)
+        self.poly_sides_spin = QSpinBox()
+        self.poly_sides_spin.setRange(3, 36)
+        self.poly_sides_spin.setValue(5)
+        self.poly_sides_spin.valueChanged.connect(self.on_style_changed)
+        f4.addRow("頂点の数 (N角形):", self.poly_sides_spin)
+        layout.addWidget(poly_box)
+
+        # 5. ハッチングプロパティ
         hatch_box = QGroupBox("ハッチングプロパティ")
         f2 = QFormLayout(hatch_box)
-        self.hatch_check = QCheckBox("ハッチング有効")
+        self.hatch_check = QCheckBox("ハッチングを有効にする")
         self.hatch_check.toggled.connect(self.on_style_changed)
-
         self.hatch_pattern_combo = QComboBox()
-        self.hatch_pattern_combo.addItems(
-            ["ANSI31 (斜線)", "ANSI37 (格子)", "DOTS (ドット)", "SOLID (ベタ塗り)"]
-        )
+        self.hatch_pattern_combo.addItems([
+            "片方向斜線 (Single)", "両方向斜線 (Cross)", "ドット (Dots)", "ベタ塗り (Solid)"
+        ])
         self.hatch_pattern_combo.currentIndexChanged.connect(self.on_style_changed)
-
         self.hatch_angle_spin = QSpinBox()
         self.hatch_angle_spin.setRange(0, 360)
         self.hatch_angle_spin.setValue(45)
         self.hatch_angle_spin.valueChanged.connect(self.on_style_changed)
-
         self.hatch_spacing_spin = QSpinBox()
         self.hatch_spacing_spin.setRange(4, 100)
         self.hatch_spacing_spin.setValue(10)
         self.hatch_spacing_spin.valueChanged.connect(self.on_style_changed)
-
         f2.addRow(self.hatch_check)
         f2.addRow("パターン:", self.hatch_pattern_combo)
         f2.addRow("角度:", self.hatch_angle_spin)
-        f2.addRow("尺度/間隔:", self.hatch_spacing_spin)
+        f2.addRow("間隔:", self.hatch_spacing_spin)
         layout.addWidget(hatch_box)
 
+        # 6. 雲マークプロパティ
         cloud_box = QGroupBox("雲マークプロパティ")
         f3 = QFormLayout(cloud_box)
         self.cloud_arc_spin = QSpinBox()
         self.cloud_arc_spin.setRange(5, 100)
         self.cloud_arc_spin.setValue(20)
         self.cloud_arc_spin.valueChanged.connect(self.on_style_changed)
-
         self.cloud_style_combo = QComboBox()
         self.cloud_style_combo.addItems(["標準 (Standard)", "カリグラフィ"])
         self.cloud_style_combo.currentIndexChanged.connect(self.on_style_changed)
-
         f3.addRow("弧の長さ:", self.cloud_arc_spin)
         f3.addRow("スタイル:", self.cloud_style_combo)
         layout.addWidget(cloud_box)
@@ -697,30 +668,90 @@ class MainWindow(QMainWindow):
         scroll_area.setWidget(dock_contents)
         scroll_area.setWidgetResizable(True)
         scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-
         cad_dock.setWidget(scroll_area)
 
         layer_dock = QDockWidget("レイヤー管理", self)
-        layer_dock.setAllowedAreas(
-            Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea
-        )
-        self.layer_dock_widget = LayerDockWidget(
-            self.layer_manager, self.scene, self
-        )
+        layer_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self.layer_dock_widget = LayerDockWidget(self.layer_manager, self.scene, self)
         layer_dock.setWidget(self.layer_dock_widget)
 
         self.addDockWidget(Qt.RightDockWidgetArea, cad_dock)
         self.addDockWidget(Qt.RightDockWidgetArea, layer_dock)
-
         self.tabifyDockWidget(cad_dock, layer_dock)
         cad_dock.raise_()
+
+    def save_project(self):
+        if getattr(self, "current_pdf_path", None) is None:
+            QMessageBox.warning(self, "警告", "保存するPDFが読み込まれていません。")
+            return
+            
+        output_path, _ = QFileDialog.getSaveFileName(
+            self, "プロジェクトを保存", "", "MyPDF Project Files (*.mypdf)"
+        )
+        if output_path:
+            if ProjectManager.save_project(self.scene, self.current_pdf_path, output_path):
+                QMessageBox.information(self, "完了", "プロジェクトを保存しました。\n次回このファイルを開くことで再編集可能です。")
+                self.log_cmd(f"プロジェクト保存: {output_path}")
+            else:
+                QMessageBox.critical(self, "エラー", "保存に失敗しました。")
+
+    def open_project(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "プロジェクトを開く", "", "MyPDF Project Files (*.mypdf)"
+        )
+        if not file_path:
+            return
+            
+        result = ProjectManager.load_project(file_path)
+        if not result:
+            QMessageBox.critical(self, "エラー", "プロジェクトの読み込みに失敗しました。")
+            return
+            
+        pdf_path, items = result
+        if not os.path.exists(pdf_path):
+            QMessageBox.warning(self, "警告", f"元の背景PDFファイルが見つかりません:\n{pdf_path}")
+            return
+            
+        self.pdf_handler.open_pdf(pdf_path)
+        self.current_page = 0
+        self.current_pdf_path = pdf_path
+        self.load_current_page()
+        
+        for item in items:
+            self.scene.addItem(item)
+            self.scene.apply_layer_to_item(item)
+            
+        self.log_cmd(f"プロジェクトを開きました: {file_path}")
+
+    def import_cad(self):
+        if not CadConverter.is_available():
+            QMessageBox.warning(self, "ライブラリ不足", "CAD変換には外部ライブラリが必要です。\nコマンドプロンプトで以下を実行してください:\npip install ezdxf matplotlib")
+            return
+            
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "DXFファイルを選択", "", "CAD Files (*.dxf)"
+        )
+        if not file_path:
+            return
+            
+        pdf_path = file_path + ".pdf"
+        self.log_cmd(f"CAD変換中... しばらくお待ちください: {file_path}")
+        QApplication.processEvents()
+        
+        if CadConverter.convert_dxf_to_pdf(file_path, pdf_path):
+            QMessageBox.information(self, "完了", "CADファイルをPDFに変換しました。")
+            self.pdf_handler.open_pdf(pdf_path)
+            self.current_page = 0
+            self.current_pdf_path = pdf_path
+            self.load_current_page()
+            self.log_cmd(f"CAD読込完了: {pdf_path}")
+        else:
+            QMessageBox.critical(self, "エラー", "CADファイルの変換に失敗しました。")
 
     def on_scale_changed(self):
         self.scene.scale_manager.pixels = float(self.scale_px_spin.value())
         self.scene.scale_manager.unit_value = float(self.scale_val_spin.value())
-        self.log_cmd(
-            f"コマンド: 縮尺を変更しました ({self.scale_px_spin.value()}px = {self.scale_val_spin.value()}m)"
-        )
+        self.log_cmd(f"コマンド: 縮尺を変更しました ({self.scale_px_spin.value()}px = {self.scale_val_spin.value()}m)")
 
     def reset_zoom(self):
         self.view.resetTransform()
@@ -742,9 +773,7 @@ class MainWindow(QMainWindow):
             self.on_style_changed()
 
     def choose_text_color(self):
-        color = QColorDialog.getColor(
-            self.scene.text_color, self, "文字色の選択"
-        )
+        color = QColorDialog.getColor(self.scene.text_color, self, "文字色の選択")
         if color.isValid():
             self.scene.text_color = color
             self.text_color_btn.setStyleSheet(f"color: {color.name()};")
@@ -753,9 +782,7 @@ class MainWindow(QMainWindow):
     def on_stamp_changed(self):
         text = self.stamp_combo.currentText()
         if text == "＋ 新規スタンプ追加...":
-            new_stamp, ok = QInputDialog.getText(
-                self, "スタンプ追加", "新規スタンプの文字列を入力:"
-            )
+            new_stamp, ok = QInputDialog.getText(self, "スタンプ追加", "新規スタンプの文字列を入力:")
             if ok and new_stamp.strip():
                 idx = self.stamp_combo.count() - 1
                 self.stamp_combo.insertItem(idx, new_stamp.strip())
@@ -767,11 +794,9 @@ class MainWindow(QMainWindow):
             self.scene.stamp_type = text
 
     def on_image_ratio_changed(self):
-        selected = self.scene.selectedItems()
-        for item in selected:
-            if isinstance(item, ResizablePixmapItem):
-                ratio = self.img_ratio_spin.value()
-                item.set_by_ratio(float(ratio))
+        """スピンボックス変更による等倍拡大縮小イベント"""
+        ratio = self.img_ratio_spin.value()
+        self.scene.set_selected_items_scale(ratio)
 
     def on_style_changed(self):
         self.scene.font_family = self.font_combo.currentFont().family()
@@ -780,42 +805,27 @@ class MainWindow(QMainWindow):
         self.scene.text_italic = self.italic_btn.isChecked()
 
         self.scene.pen_width = self.pen_width_spin.value()
-        pen_styles = [
-            Qt.SolidLine,
-            Qt.DashLine,
-            Qt.DotLine,
-            Qt.DashDotLine,
-        ]
-        self.scene.pen_style = pen_styles[
-            self.pen_style_combo.currentIndex()
-        ]
+        pen_styles = [Qt.SolidLine, Qt.DashLine, Qt.DotLine, Qt.DashDotLine]
+        self.scene.pen_style = pen_styles[self.pen_style_combo.currentIndex()]
 
         snap_map = [0, 15, 45, 90]
         self.scene.snap_angle = snap_map[self.snap_combo.currentIndex()]
 
         self.scene.arrow_size = self.arrow_size_spin.value()
         shape_map = ["none", "open", "filled", "dot", "tick"]
-        self.scene.start_arrow_shape = shape_map[
-            self.start_arrow_combo.currentIndex()
-        ]
-        self.scene.end_arrow_shape = shape_map[
-            self.end_arrow_combo.currentIndex()
-        ]
+        self.scene.start_arrow_shape = shape_map[self.start_arrow_combo.currentIndex()]
+        self.scene.end_arrow_shape = shape_map[self.end_arrow_combo.currentIndex()]
 
         self.scene.hatch_enabled = self.hatch_check.isChecked()
-        pat_map = ["ANSI31", "ANSI37", "DOTS", "SOLID"]
-        self.scene.hatch_pattern = pat_map[
-            self.hatch_pattern_combo.currentIndex()
-        ]
+        pat_map = ["SINGLE", "CROSS", "DOTS", "SOLID"]
+        self.scene.hatch_pattern = pat_map[self.hatch_pattern_combo.currentIndex()]
         self.scene.hatch_angle = self.hatch_angle_spin.value()
         self.scene.hatch_spacing = self.hatch_spacing_spin.value()
 
         self.scene.cloud_arc_length = self.cloud_arc_spin.value()
-        self.scene.cloud_style = (
-            "standard"
-            if self.cloud_style_combo.currentIndex() == 0
-            else "calligraphy"
-        )
+        self.scene.cloud_style = "standard" if self.cloud_style_combo.currentIndex() == 0 else "calligraphy"
+
+        self.scene.polygon_sides = self.poly_sides_spin.value()
 
         self.scene.update_selected_items_style()
 
@@ -834,82 +844,49 @@ class MainWindow(QMainWindow):
         self.log_cmd(f"モード変更: {mode}")
 
     def open_pdf(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "PDFを選択", "", "PDF Files (*.pdf)"
-        )
-        if not file_path:
-            return
-
+        file_path, _ = QFileDialog.getOpenFileName(self, "PDFを選択", "", "PDF Files (*.pdf)")
+        if not file_path: return
         self.pdf_handler.open_pdf(file_path)
         self.current_page = 0
+        self.current_pdf_path = file_path
         self.load_current_page()
         self.log_cmd(f"ファイル指定: {file_path}")
 
     def save_pdf(self):
-        if not self.pdf_handler.is_open():
-            return
-        output_path, _ = QFileDialog.getSaveFileName(
-            self, "PDFエクスポート保存", "", "PDF Files (*.pdf)"
-        )
+        if not self.pdf_handler.is_open(): return
+        output_path, _ = QFileDialog.getSaveFileName(self, "PDFエクスポート保存", "", "PDF Files (*.pdf)")
         if output_path:
-            if self.storage_manager.export_pdf_with_annotations(
-                self.pdf_handler, self.scene, self.current_page, output_path
-            ):
-                QMessageBox.information(
-                    self, "保存完了", f"エクスポート完了:\n{output_path}"
-                )
+            if self.storage_manager.export_pdf_with_annotations(self.pdf_handler, self.scene, self.current_page, output_path):
+                QMessageBox.information(self, "保存完了", f"エクスポート完了:\n{output_path}")
                 self.log_cmd(f"エクスポート保存完了: {output_path}")
             else:
-                QMessageBox.critical(
-                    self, "エラー", "PDFの保存に失敗しました。"
-                )
+                QMessageBox.critical(self, "エラー", "PDFの保存に失敗しました。")
 
     def save_pdf_as(self):
         self.save_pdf()
 
     def print_current_view(self):
-        if not self.pdf_handler.is_open():
-            return
+        if not self.pdf_handler.is_open(): return
         PrintHandler.print_scene(self.scene, self)
         self.log_cmd("印刷ダイアログを呼び出しました")
 
     def merge_pdf(self):
         if not self.pdf_handler.is_open():
-            QMessageBox.warning(
-                self, "警告", "先に元となるPDFを開いてください。"
-            )
+            QMessageBox.warning(self, "警告", "先に元となるPDFを開いてください。")
             return
-
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "結合するPDFを選択", "", "PDF Files (*.pdf)"
-        )
-        if not file_path:
-            return
-
+        file_path, _ = QFileDialog.getOpenFileName(self, "結合するPDFを選択", "", "PDF Files (*.pdf)")
+        if not file_path: return
         if self.pdf_handler.merge_pdf(file_path):
             self.update_page_label()
-            QMessageBox.information(
-                self, "完了", "PDFを末尾に結合しました。"
-            )
+            QMessageBox.information(self, "完了", "PDFを末尾に結合しました。")
             self.log_cmd(f"PDF結合完了: {file_path}")
 
     def delete_current_page(self):
-        if not self.pdf_handler.is_open():
-            return
-
+        if not self.pdf_handler.is_open(): return
         if self.pdf_handler.get_page_count() <= 1:
-            QMessageBox.warning(
-                self, "警告", "これ以上ページを削除できません。"
-            )
+            QMessageBox.warning(self, "警告", "これ以上ページを削除できません。")
             return
-
-        reply = QMessageBox.question(
-            self,
-            "確認",
-            f"現在のページ（{self.current_page + 1} ページ目）を削除しますか？",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-
+        reply = QMessageBox.question(self, "確認", f"現在のページ（{self.current_page + 1} ページ目）を削除しますか？", QMessageBox.Yes | QMessageBox.No)
         if reply == QMessageBox.Yes:
             if self.pdf_handler.delete_page(self.current_page):
                 if self.current_page >= self.pdf_handler.get_page_count():
@@ -919,18 +896,8 @@ class MainWindow(QMainWindow):
 
     def goto_page_dialog(self):
         total = self.pdf_handler.get_page_count()
-        if total <= 0:
-            return
-
-        page_num, ok = QInputDialog.getInt(
-            self,
-            "ページ移動",
-            f"移動先のページ番号を入力 (1 - {total}):",
-            value=self.current_page + 1,
-            minValue=1,
-            maxValue=total,
-        )
-
+        if total <= 0: return
+        page_num, ok = QInputDialog.getInt(self, "ページ移動", f"移動先のページ番号を入力 (1 - {total}):", value=self.current_page + 1, minValue=1, maxValue=total)
         if ok:
             self.current_page = page_num - 1
             self.load_current_page()
@@ -941,23 +908,21 @@ class MainWindow(QMainWindow):
             self.load_current_page()
 
     def next_page(self):
-        if (
-            self.pdf_handler.is_open()
-            and self.current_page < self.pdf_handler.get_page_count() - 1
-        ):
+        if self.pdf_handler.is_open() and self.current_page < self.pdf_handler.get_page_count() - 1:
             self.current_page += 1
             self.load_current_page()
 
     def load_current_page(self):
         pixmap = self.pdf_handler.render_page(self.current_page)
-        if pixmap is None:
-            return
+        if pixmap is None: return
 
         self.scene.clear()
         self.undo_stack.clear()
 
         pdf_item = QGraphicsPixmapItem(pixmap)
         pdf_item.setZValue(-1)
+        pdf_item.setAcceptedMouseButtons(Qt.NoButton)
+        
         self.scene.addItem(pdf_item)
         self.scene.setSceneRect(QRectF(pixmap.rect()))
 
@@ -967,9 +932,7 @@ class MainWindow(QMainWindow):
     def update_page_label(self):
         total = self.pdf_handler.get_page_count()
         if total > 0:
-            self.page_label.setText(
-                f" {self.current_page + 1} / {total} ページ "
-            )
+            self.page_label.setText(f" {self.current_page + 1} / {total} ページ ")
         else:
             self.page_label.setText(" 0 / 0 ページ ")
 

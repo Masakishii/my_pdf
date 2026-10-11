@@ -110,7 +110,7 @@ class PdfDrawingScene(QGraphicsScene):
         self.polyline_points = []
         self.marker_path = None
         self.marker_width = 18
-        self.marker_alpha = 110  # 半透明度 (0-255)
+        self.marker_alpha = 110
 
         self.pen_color = QColor("red")
         self.pen_width = 2
@@ -131,8 +131,10 @@ class PdfDrawingScene(QGraphicsScene):
         self.cloud_arc_length = 20
         self.cloud_style = "standard"
 
+        self.polygon_sides = 5
+
         self.hatch_enabled = False
-        self.hatch_pattern = "ANSI31"
+        self.hatch_pattern = "SINGLE"
         self.hatch_angle = 45
         self.hatch_spacing = 10
 
@@ -150,11 +152,56 @@ class PdfDrawingScene(QGraphicsScene):
 
         self.selectionChanged.connect(self.update_selected_items_style)
 
+    def group_selected_items(self):
+        """選択されている複数のオブジェクトをグループ化"""
+        selected = self.selectedItems()
+        if len(selected) < 2:
+            return None
+
+        group = QGraphicsItemGroup()
+
+        # 各アイテムの選択を一旦解除してグループへ登録
+        for item in selected:
+            item.setSelected(False)
+            group.addToGroup(item)
+
+        self.addItem(group)
+        self.apply_layer_to_item(group)
+        group.setSelected(True)
+        self.add_undo_command(group, "オブジェクトをグループ化")
+        return group
+
+    def ungroup_selected_items(self):
+        """選択されたグループを分解"""
+        selected = self.selectedItems()
+        for item in selected:
+            if isinstance(item, QGraphicsItemGroup):
+                items_in_group = item.childItems()
+                self.destroyItemGroup(item)
+                for child in items_in_group:
+                    child.setSelected(True)
+
+    def set_selected_items_scale(self, ratio_percent):
+        """選択アイテム（画像・グループ・文字スタンプ含む）の拡大縮小"""
+        selected = self.selectedItems()
+        scale_val = max(0.1, float(ratio_percent) / 100.0)
+
+        for item in selected:
+            if isinstance(item, ResizablePixmapItem):
+                item.set_by_ratio(ratio_percent)
+            else:
+                # グループや図形・テキスト等の等倍スケール変更
+                item.setScale(scale_val)
+
     def export_selected_to_stamp(self, save_path):
-        """選択されているオブジェクト群を透明背景スタンプ画像として保存"""
+        """選択アイテム（グループ対応）を日付処理を含めて透明PNGスタンプとして保存"""
         selected = self.selectedItems()
         if not selected:
             return False
+
+        # グループやテキスト内の日付プレースホルダーを更新
+        for item in selected:
+            self._update_item_date_placeholders(item)
 
         bounding_rect = QRectF()
         for item in selected:
@@ -171,6 +218,8 @@ class PdfDrawingScene(QGraphicsScene):
         image = QImage(w, h, QImage.Format_ARGB32)
         image.fill(Qt.transparent)
 
+        self.clearSelection()
+
         painter = QPainter(image)
         self.render(
             painter,
@@ -179,8 +228,19 @@ class PdfDrawingScene(QGraphicsScene):
         )
         painter.end()
 
+        for item in selected:
+            item.setSelected(True)
+
         image.save(save_path, "PNG")
         return True
+
+    def _update_item_date_placeholders(self, item):
+        """アイテム内の日付プレースホルダーを処理"""
+        if isinstance(item, EditableTextItem):
+            item.setPlainText(resolve_stamp_text(item.toPlainText()))
+        elif isinstance(item, QGraphicsItemGroup):
+            for child in item.childItems():
+                self._update_item_date_placeholders(child)
 
     def apply_layer_to_item(self, item):
         active_layer = self.layer_manager.get_active_layer()
@@ -235,9 +295,9 @@ class PdfDrawingScene(QGraphicsScene):
         line_pen = QPen(self.pen_color, 1, self.pen_style)
         painter.setPen(line_pen)
 
-        if self.hatch_pattern in ["ANSI31", "ANSI37"]:
+        if self.hatch_pattern in ["SINGLE", "CROSS"]:
             painter.drawLine(0, 0, 0, spacing)
-            if self.hatch_pattern == "ANSI37":
+            if self.hatch_pattern == "CROSS":
                 painter.drawLine(0, 0, spacing, 0)
         elif self.hatch_pattern == "DOTS":
             painter.drawPoint(spacing // 2, spacing // 2)
@@ -314,7 +374,6 @@ class PdfDrawingScene(QGraphicsScene):
                 item.setDefaultTextColor(self.text_color)
 
     def keyPressEvent(self, event):
-        # 選択要素の削除（Delete / Backspace）
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
             selected = self.selectedItems()
             for item in selected:
@@ -340,7 +399,6 @@ class PdfDrawingScene(QGraphicsScene):
         if self.measurement_tool.handle_press(self.mode, pos, event):
             return
 
-        # マーカー（蛍光ペン）フリーハンド開始
         if self.mode == "marker":
             if event.button() == Qt.LeftButton:
                 self.marker_path = QPainterPath(pos)
@@ -388,7 +446,8 @@ class PdfDrawingScene(QGraphicsScene):
                 None, "テキスト入力", "文字を入力してください:"
             )
             if ok and text_str:
-                text_item = EditableTextItem(text_str)
+                display_text = resolve_stamp_text(text_str)
+                text_item = EditableTextItem(display_text)
                 text_item.setPos(pos)
                 text_item.setFont(self.get_current_font())
                 text_item.setDefaultTextColor(self.text_color)
@@ -471,7 +530,6 @@ class PdfDrawingScene(QGraphicsScene):
         if self.measurement_tool.handle_move(self.mode, curr):
             return
 
-        # マーカーフリーハンド追従
         if self.mode == "marker" and self.marker_path and self.temp_item:
             self.marker_path.lineTo(curr)
             self.temp_item.setPath(self.marker_path)
@@ -490,14 +548,27 @@ class PdfDrawingScene(QGraphicsScene):
             snapped_curr = self._apply_angle_snap(
                 self.start_point, curr, force_snap=is_shift
             )
-            rect = QRectF(self.start_point, curr).normalized()
+
+            w = curr.x() - self.start_point.x()
+            h = curr.y() - self.start_point.y()
+            if (
+                self.mode in ["rect", "ellipse", "triangle", "polygon", "cloud"]
+                and is_shift
+            ):
+                side = max(abs(w), abs(h))
+                w = side if w >= 0 else -side
+                h = side if h >= 0 else -side
+
+            rect = QRectF(
+                self.start_point.x(), self.start_point.y(), w, h
+            ).normalized()
 
             if self.mode in ["rect", "ellipse"]:
                 self.temp_item.setRect(rect)
             elif self.mode == "triangle":
                 self.temp_item.setPath(self._create_triangle_path(rect))
             elif self.mode == "polygon":
-                self.temp_item.setPath(self._create_polygon_path(rect, sides=5))
+                self.temp_item.setPath(self._create_polygon_path(rect))
             elif self.mode in ["line", "dash_line"]:
                 self.temp_item.setLine(
                     self.start_point.x(),
@@ -535,7 +606,6 @@ class PdfDrawingScene(QGraphicsScene):
         ):
             return
 
-        # マーカー確定
         if self.mode == "marker" and self.temp_item and self.marker_path:
             m_color = QColor(self.pen_color)
             m_color.setAlpha(self.marker_alpha)
@@ -569,7 +639,20 @@ class PdfDrawingScene(QGraphicsScene):
             snapped_end = self._apply_angle_snap(
                 self.start_point, end_point, force_snap=is_shift
             )
-            rect = QRectF(self.start_point, end_point).normalized()
+
+            w = end_point.x() - self.start_point.x()
+            h = end_point.y() - self.start_point.y()
+            if (
+                self.mode in ["rect", "ellipse", "triangle", "polygon", "cloud"]
+                and is_shift
+            ):
+                side = max(abs(w), abs(h))
+                w = side if w >= 0 else -side
+                h = side if h >= 0 else -side
+
+            rect = QRectF(
+                self.start_point.x(), self.start_point.y(), w, h
+            ).normalized()
 
             final_item = None
             pen = self.get_current_pen()
@@ -603,9 +686,7 @@ class PdfDrawingScene(QGraphicsScene):
                 and rect.width() > 5
                 and rect.height() > 5
             ):
-                final_item = QGraphicsPathItem(
-                    self._create_polygon_path(rect, sides=5)
-                )
+                final_item = QGraphicsPathItem(self._create_polygon_path(rect))
                 final_item.setPen(pen)
                 final_item.setBrush(brush)
 
@@ -647,7 +728,8 @@ class PdfDrawingScene(QGraphicsScene):
                         )
                         path_item.setPen(pen)
 
-                        text_item = EditableTextItem(text_str)
+                        display_text = resolve_stamp_text(text_str)
+                        text_item = EditableTextItem(display_text)
                         text_item.setFont(self.get_current_font())
                         text_item.setDefaultTextColor(self.pen_color)
 
@@ -724,10 +806,11 @@ class PdfDrawingScene(QGraphicsScene):
         path.closeSubpath()
         return path
 
-    def _create_polygon_path(self, rect, sides=5):
+    def _create_polygon_path(self, rect):
         path = QPainterPath()
         cx, cy = rect.center().x(), rect.center().y()
         rx, ry = rect.width() / 2, rect.height() / 2
+        sides = self.polygon_sides
 
         for i in range(sides):
             angle = i * (2 * math.pi / sides) - math.pi / 2
