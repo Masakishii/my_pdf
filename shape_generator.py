@@ -1,7 +1,9 @@
 import math
-from PySide6.QtCore import QPointF
-from PySide6.QtGui import QFont, QPainterPath, QPen
-from PySide6.QtWidgets import QGraphicsItemGroup, QGraphicsRectItem
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QGraphicsEllipseItem, QGraphicsItemGroup, QGraphicsRectItem
+)
 
 from canvas_items import EditableTextItem, resolve_stamp_text
 
@@ -84,50 +86,149 @@ class ShapeGenerator:
 
     @staticmethod
     def path_to_cloud(base_path, arc_length, style, invert):
+        """元のパスの各線分に対して、外向きの垂直法線ベクトルを用いて綺麗な雲マークを生成"""
         cloud_path = QPainterPath()
-        length = base_path.length()
-        if length <= 0:
+        
+        # パスを線分（頂点配列）に分解
+        polygons = base_path.toSubpathPolygons()
+        if not polygons:
             return base_path
-            
+
         depth = arc_length * 0.4 if style == "standard" else arc_length * 0.7
         if invert:
             depth = -depth
-            
-        num_arcs = max(1, int(length / arc_length))
-        actual_step = length / num_arcs
-        curr_dist = 0.0
-        
-        cloud_path.moveTo(base_path.pointAtPercent(0.0))
-        for i in range(1, num_arcs + 1):
-            next_dist = i * actual_step
-            next_pt = base_path.pointAtPercent(next_dist / length)
-            mid_pt = base_path.pointAtPercent((curr_dist + actual_step / 2) / length)
-            rad = math.radians(base_path.angleAtPercent((curr_dist + actual_step / 2) / length))
-            
-            ctrl_pt = QPointF(
-                mid_pt.x() - math.sin(rad) * depth,
-                mid_pt.y() - (-math.cos(rad)) * depth,
-            )
-            cloud_path.quadTo(ctrl_pt, next_pt)
-            curr_dist = next_dist
-            
+
+        for poly in polygons:
+            if poly.count() < 2:
+                continue
+                
+            cloud_path.moveTo(poly[0])
+            for i in range(poly.count() - 1):
+                p1 = poly[i]
+                p2 = poly[i + 1]
+                
+                dx = p2.x() - p1.x()
+                dy = p2.y() - p1.y()
+                seg_len = math.hypot(dx, dy)
+                
+                if seg_len <= 0:
+                    continue
+                    
+                num_arcs = max(1, int(round(seg_len / arc_length)))
+                
+                # 進行方向に対する垂直外向き単位法線ベクトル (dy/len, -dx/len)
+                nx = (dy / seg_len) * depth
+                ny = (-dx / seg_len) * depth
+                
+                curr_p = p1
+                for j in range(1, num_arcs + 1):
+                    t = j / num_arcs
+                    next_p = QPointF(p1.x() + dx * t, p1.y() + dy * t)
+                    
+                    # 弧の中点とベジェ制御点
+                    mid_x = (curr_p.x() + next_p.x()) / 2.0
+                    mid_y = (curr_p.y() + next_p.y()) / 2.0
+                    ctrl_p = QPointF(mid_x + nx, mid_y + ny)
+                    
+                    cloud_path.quadTo(ctrl_p, next_p)
+                    curr_p = next_p
+                    
         return cloud_path
 
     @staticmethod
-    def create_stamp_item(pos, stamp_type, color, font_family):
+    def _create_pen_with_style(color, width, style_name):
+        """線種名に応じたQPenを生成"""
+        pen = QPen(color, width)
+        s = style_name
+        if s == "実線":
+            pen.setStyle(Qt.SolidLine)
+        elif s == "破線":
+            pen.setStyle(Qt.DashLine)
+        elif s == "点線":
+            pen.setStyle(Qt.DotLine)
+        elif s == "1点鎖線":
+            pen.setStyle(Qt.DashDotLine)
+        elif s == "2点鎖線":
+            pen.setStyle(Qt.DashDotDotLine)
+        elif s == "センター線":
+            pen.setStyle(Qt.CustomDashLine)
+            pen.setDashPattern([12, 3, 3, 3])
+        elif s == "隠線":
+            pen.setStyle(Qt.CustomDashLine)
+            pen.setDashPattern([4, 4])
+        elif s == "ファントム線":
+            pen.setStyle(Qt.CustomDashLine)
+            pen.setDashPattern([12, 3, 3, 3, 3, 3])
+        else:
+            pen.setStyle(Qt.SolidLine)
+        return pen
+
+    @staticmethod
+    def create_stamp_item(pos, stamp_type, text_color, border_color, font_family, font_size=16, border_shape="長方形", border_width=3, border_style="実線"):
+        """指定スタイルのスタンプオブジェクト（QGraphicsItemGroup）を作成"""
         group = QGraphicsItemGroup()
         
-        text_item = EditableTextItem(resolve_stamp_text(stamp_type))
-        text_item.setFont(QFont(font_family, 16, QFont.Bold))
-        text_item.setDefaultTextColor(color)
+        resolved_text = resolve_stamp_text(stamp_type)
+        text_item = EditableTextItem(resolved_text)
+        text_item.setFont(QFont(font_family, font_size, QFont.Bold))
+        text_item.setDefaultTextColor(text_color)
         
         t_rect = text_item.boundingRect()
-        rect_item = QGraphicsRectItem(0, 0, t_rect.width() + 40, t_rect.height() + 20)
-        rect_item.setPen(QPen(color, 3))
+        pad_x, pad_y = 20, 10
+        w = t_rect.width() + (pad_x * 2)
+        h = t_rect.height() + (pad_y * 2)
         
-        text_item.setPos(20, 10)
-        group.addToGroup(rect_item)
+        pen = ShapeGenerator._create_pen_with_style(border_color, border_width, border_style)
+        
+        if border_shape == "長方形":
+            frame = QGraphicsRectItem(0, 0, w, h)
+            frame.setPen(pen)
+            group.addToGroup(frame)
+        elif border_shape == "角丸長方形":
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(0, 0, w, h), 12, 12)
+            from PySide6.QtWidgets import QGraphicsPathItem
+            frame = QGraphicsPathItem(path)
+            frame.setPen(pen)
+            group.addToGroup(frame)
+        elif border_shape == "楕円 (丸)":
+            frame = QGraphicsEllipseItem(0, 0, w, h)
+            frame.setPen(pen)
+            group.addToGroup(frame)
+        elif border_shape == "二重枠":
+            frame1 = QGraphicsRectItem(0, 0, w, h)
+            frame1.setPen(pen)
+            
+            pen2 = ShapeGenerator._create_pen_with_style(border_color, max(1, border_width - 1), border_style)
+            frame2 = QGraphicsRectItem(4, 4, w - 8, h - 8)
+            frame2.setPen(pen2)
+            
+            group.addToGroup(frame1)
+            group.addToGroup(frame2)
+
+        text_item.setPos(pad_x, pad_y)
         group.addToGroup(text_item)
         group.setPos(pos)
         
         return group
+
+    @staticmethod
+    def generate_stamp_pixmap(stamp_type, text_color, border_color, font_family, font_size=16, border_shape="長方形", border_width=3, border_style="実線"):
+        """パネルのプレビュー表示用に QPixmap 画像をレンダリング生成"""
+        from PySide6.QtWidgets import QGraphicsScene
+        scene = QGraphicsScene()
+        stamp_item = ShapeGenerator.create_stamp_item(
+            QPointF(0, 0), stamp_type, text_color, border_color, font_family, font_size, border_shape, border_width, border_style
+        )
+        scene.addItem(stamp_item)
+        
+        rect = stamp_item.boundingRect().adjusted(-5, -5, 5, 5)
+        image = QImage(int(rect.width()), int(rect.height()), QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.Antialiasing)
+        scene.render(painter, QRectF(image.rect()), rect)
+        painter.end()
+        
+        return QPixmap.fromImage(image)

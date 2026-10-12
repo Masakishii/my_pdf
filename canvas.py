@@ -60,12 +60,19 @@ class PdfDrawingScene(QGraphicsScene):
         self.pen_color = QColor("red")
         self.pen_width = 2
         self.pen_style = "実線"
-        
+
         self.font_family = "Arial"
         self.text_size = 14
         self.text_bold = False
         self.text_italic = False
         self.text_color = QColor("red")
+
+        # スタンプ個別設定
+        self.stamp_type = "APPROVED {date}"
+        self.stamp_border_color = QColor("red")
+        self.stamp_border_shape = "長方形"
+        self.stamp_border_style = "実線"  # 追加
+        self.stamp_border_width = 3
 
         # 矢印・スナップ設定
         self.snap_angle = 15
@@ -84,8 +91,6 @@ class PdfDrawingScene(QGraphicsScene):
         self.hatch_pattern = "SINGLE"
         self.hatch_angle = 45
         self.hatch_spacing = 10
-
-        self.stamp_type = "APPROVED {date}"
 
         # ツールマネージャー
         self.scale_manager = ScaleManager(
@@ -203,14 +208,12 @@ class PdfDrawingScene(QGraphicsScene):
         self.mode = mode
 
     def get_current_font(self):
-        """設定されているフォント名・サイズ・太字・斜体を適用したQFontを取得"""
         font = QFont(self.font_family, self.text_size)
         font.setBold(self.text_bold)
         font.setItalic(self.text_italic)
         return font
 
     def get_current_pen(self):
-        """CAD標準パターンを含むペンを取得"""
         pen = QPen(self.pen_color, self.pen_width)
         s = self.pen_style
 
@@ -319,32 +322,38 @@ class PdfDrawingScene(QGraphicsScene):
                 item.setFlag(QGraphicsItem.ItemIsMovable, not locked)
                 item.setFlag(QGraphicsItem.ItemIsSelectable, not locked)
 
-    def update_selected_items_style(self):
-        """選択されているアイテムのスタイル（文字装飾・線種・矢印・ハッチング）を一元更新"""
-        for item in self.selectedItems():
+    def _apply_style_to_item(self, item):
+        if isinstance(item, QGraphicsItemGroup):
+            for child in item.childItems():
+                self._apply_style_to_item(child)
+        elif getattr(item, "_is_marker", False):
+            item.setPen(self.get_marker_pen())
+        elif isinstance(item, EditableTextItem):
+            item.setFont(self.get_current_font())
+            item.setDefaultTextColor(self.text_color)
+        elif isinstance(
+            item,
+            (
+                QGraphicsRectItem,
+                QGraphicsEllipseItem,
+                QGraphicsLineItem,
+                QGraphicsPathItem,
+            ),
+        ):
+            item.setPen(self.get_current_pen())
             if isinstance(
                 item,
                 (
                     QGraphicsRectItem,
                     QGraphicsEllipseItem,
-                    QGraphicsLineItem,
                     QGraphicsPathItem,
                 ),
-            ):
-                item.setPen(self.get_current_pen())
-                if isinstance(
-                    item,
-                    (
-                        QGraphicsRectItem,
-                        QGraphicsEllipseItem,
-                        QGraphicsPathItem,
-                    ),
-                ) and not getattr(item, "_is_arrow", False):
-                    item.setBrush(self.get_current_brush())
+            ) and not getattr(item, "_is_arrow", False):
+                item.setBrush(self.get_current_brush())
 
-            elif isinstance(item, EditableTextItem):
-                item.setFont(self.get_current_font())
-                item.setDefaultTextColor(self.text_color)
+    def update_selected_items_style(self):
+        for item in self.selectedItems():
+            self._apply_style_to_item(item)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
@@ -463,7 +472,15 @@ class PdfDrawingScene(QGraphicsScene):
 
         elif self.mode == "stamp":
             stamp_group = ShapeGenerator.create_stamp_item(
-                pos, self.stamp_type, self.text_color, self.font_family
+                pos,
+                self.stamp_type,
+                self.text_color,
+                self.stamp_border_color,
+                self.font_family,
+                self.text_size,
+                self.stamp_border_shape,
+                self.stamp_border_width,
+                self.stamp_border_style  # 線種引数を追加
             )
             self.apply_layer_to_item(stamp_group)
             self.add_undo_command(stamp_group, "スタンプ挿入")
@@ -620,6 +637,7 @@ class PdfDrawingScene(QGraphicsScene):
         if self.mode == "marker" and self.temp_item and self.marker_path:
             final_item = QGraphicsPathItem(self.marker_path)
             final_item.setPen(self.get_marker_pen())
+            final_item._is_marker = True
             self.removeItem(self.temp_item)
             self.temp_item = None
             self.marker_path = None

@@ -45,7 +45,7 @@ class CommandLineWidget(QWidget):
 
         self.cmd_input = QLineEdit()
         self.cmd_input.setPlaceholderText(
-            "コマンドを入力 (例: line, rect, polyline, arrow, leader, table)..."
+            "コマンドを入力 (例: line, rect, polyline, arrow, stamp, table)..."
         )
         self.cmd_input.setStyleSheet(
             "QLineEdit { background-color: #252526; color: #ffffff; "
@@ -189,9 +189,9 @@ def _create_actions(mw):
     mw.redo_act = mw.undo_stack.createRedoAction(mw, "やり直し")
     mw.redo_act.setShortcut("Ctrl+Y")
 
-    mw.stamp_manager_act = QAction("スタンプ一覧", mw)
+    mw.stamp_manager_act = QAction("スタンプ一覧...", mw)
     mw.stamp_manager_act.triggered.connect(mw.open_stamp_manager)
-    mw.register_stamp_act = QAction("選択物をスタンプ化", mw)
+    mw.register_stamp_act = QAction("選択物をスタンプとして登録", mw)
     mw.register_stamp_act.triggered.connect(mw.register_selected_as_stamp)
 
 
@@ -215,6 +215,10 @@ def _create_menus(mw):
     edit_menu.addSeparator()
     edit_menu.addAction(mw.group_act)
     edit_menu.addAction(mw.ungroup_act)
+
+    tool_menu = mw.menuBar().addMenu("ツール(&T)")
+    tool_menu.addAction(mw.stamp_manager_act)
+    tool_menu.addAction(mw.register_stamp_act)
 
 
 def _create_toolbars(mw):
@@ -271,18 +275,28 @@ def _create_toolbars(mw):
         "cloud",
         "arrow",
         "leader",
+        "stamp",
     ]:
         tb_draw.addAction(mw.mode_actions[key])
 
+    tb_draw.addSeparator()
+    tb_draw.addAction(mw.stamp_manager_act)
+    tb_draw.addAction(mw.register_stamp_act)
+
     mw.addToolBarBreak()
-    st_tb = QToolBar("文字・線種スタイル")
+    st_tb = QToolBar("文字・線種・マーカースタイル")
     mw.addToolBar(Qt.TopToolBarArea, st_tb)
 
-    # 1. スナップ設定
+    # 1. スナップ＆ガイド線設定
     mw.snap_toggle = QCheckBox("位置スナップ")
     mw.snap_toggle.setChecked(True)
     mw.snap_toggle.toggled.connect(mw.on_snap_toggled)
     st_tb.addWidget(mw.snap_toggle)
+
+    mw.guide_toggle = QCheckBox("ガイド線表示")
+    mw.guide_toggle.setChecked(True)
+    mw.guide_toggle.toggled.connect(mw.on_guide_toggled)
+    st_tb.addWidget(mw.guide_toggle)
 
     st_tb.addWidget(QLabel(" 角度: "))
     mw.snap_combo = QComboBox()
@@ -353,6 +367,30 @@ def _create_toolbars(mw):
     mw.pen_style_combo.currentIndexChanged.connect(mw.on_style_changed)
     st_tb.addWidget(mw.pen_style_combo)
 
+    st_tb.addSeparator()
+
+    # 4. マーカー設定
+    st_tb.addWidget(QLabel(" マーカー: "))
+    mw.marker_color_btn = QPushButton(" ■ ")
+    mw.marker_color_btn.setStyleSheet("color: yellow;")
+    mw.marker_color_btn.clicked.connect(mw.choose_marker_color)
+    st_tb.addWidget(mw.marker_color_btn)
+
+    mw.marker_width_spin = QSpinBox()
+    mw.marker_width_spin.setRange(1, 100)
+    mw.marker_width_spin.setValue(18)
+    mw.marker_width_spin.setSuffix(" px")
+    mw.marker_width_spin.valueChanged.connect(mw.on_style_changed)
+    st_tb.addWidget(mw.marker_width_spin)
+
+    st_tb.addWidget(QLabel(" 濃度: "))
+    mw.marker_alpha_spin = QSpinBox()
+    mw.marker_alpha_spin.setRange(10, 100)
+    mw.marker_alpha_spin.setValue(40)
+    mw.marker_alpha_spin.setSuffix("%")
+    mw.marker_alpha_spin.valueChanged.connect(mw.on_style_changed)
+    st_tb.addWidget(mw.marker_alpha_spin)
+
 
 def _create_docks(mw):
     cmd_dock = QDockWidget("コマンドライン", mw)
@@ -364,6 +402,70 @@ def _create_docks(mw):
     cad_dock = QDockWidget("CAD詳細プロパティ", mw)
     contents = QWidget()
     layout = QVBoxLayout(contents)
+
+    # 簡易スタンプ設定 ＆ リアルタイム・プレビュー パネル
+    stamp_box = QGroupBox("簡易スタンプ設定 & プレビュー")
+    f_stamp = QFormLayout(stamp_box)
+
+    mw.stamp_preview_label = QLabel()
+    mw.stamp_preview_label.setFixedHeight(70)
+    mw.stamp_preview_label.setAlignment(Qt.AlignCenter)
+    mw.stamp_preview_label.setStyleSheet(
+        "QLabel { background-color: #ffffff; border: 1px dashed #a0a0a0; border-radius: 4px; padding: 4px; }"
+    )
+    layout.addWidget(mw.stamp_preview_label)
+
+    mw.stamp_preset_combo = QComboBox()
+    mw.stamp_preset_combo.addItems([
+        "APPROVED {date}",
+        "承認 {date}",
+        "検印 {date}",
+        "受付 {datetime}",
+        "マル秘",
+        "{YYYY/MM/DD}",
+        "直接入力..."
+    ])
+    mw.stamp_preset_combo.currentIndexChanged.connect(mw.on_stamp_preset_changed)
+
+    mw.stamp_text_input = QLineEdit("APPROVED {date}")
+    mw.stamp_text_input.textChanged.connect(mw.on_style_changed)
+
+    mw.stamp_border_shape_combo = QComboBox()
+    mw.stamp_border_shape_combo.addItems(["長方形", "角丸長方形", "楕円 (丸)", "二重枠", "枠なし"])
+    mw.stamp_border_shape_combo.currentIndexChanged.connect(mw.on_style_changed)
+
+    # ★ 枠線の線種コンボボックスを追加
+    mw.stamp_border_style_combo = QComboBox()
+    mw.stamp_border_style_combo.addItems([
+        "実線", "破線", "点線", "1点鎖線", "2点鎖線", "センター線", "隠線", "ファントム線"
+    ])
+    mw.stamp_border_style_combo.currentIndexChanged.connect(mw.on_style_changed)
+
+    mw.stamp_border_width_spin = QSpinBox()
+    mw.stamp_border_width_spin.setRange(1, 10)
+    mw.stamp_border_width_spin.setValue(3)
+    mw.stamp_border_width_spin.valueChanged.connect(mw.on_style_changed)
+
+    btn_color_layout = QHBoxLayout()
+    mw.stamp_text_color_btn = QPushButton("文字色 ■")
+    mw.stamp_text_color_btn.setStyleSheet("color: red;")
+    mw.stamp_text_color_btn.clicked.connect(mw.choose_stamp_text_color)
+
+    mw.stamp_border_color_btn = QPushButton("枠色 ■")
+    mw.stamp_border_color_btn.setStyleSheet("color: red;")
+    mw.stamp_border_color_btn.clicked.connect(mw.choose_stamp_border_color)
+
+    btn_color_layout.addWidget(mw.stamp_text_color_btn)
+    btn_color_layout.addWidget(mw.stamp_border_color_btn)
+
+    f_stamp.addRow("定型文言:", mw.stamp_preset_combo)
+    f_stamp.addRow("文言編集:", mw.stamp_text_input)
+    f_stamp.addRow("枠線形状:", mw.stamp_border_shape_combo)
+    f_stamp.addRow("枠の線種:", mw.stamp_border_style_combo)  # 追加
+    f_stamp.addRow("枠線の太さ:", mw.stamp_border_width_spin)
+    f_stamp.addRow("スタンプ色:", btn_color_layout)
+
+    layout.addWidget(stamp_box)
 
     # 1. 矢印＆引き出し線プロパティ
     arrow_box = QGroupBox("矢印・引き出し線プロパティ")

@@ -1,7 +1,7 @@
 import os
 import sys
 from PySide6.QtCore import QPoint, QRectF, QTimer, Qt
-from PySide6.QtGui import QPainter, QPdfWriter, QPixmap, QUndoStack
+from PySide6.QtGui import QColor, QPainter, QPdfWriter, QPixmap, QUndoStack
 from PySide6.QtWidgets import (
     QApplication,
     QColorDialog,
@@ -21,6 +21,7 @@ from layers import LayerManager
 from pdf_handler import PdfHandler
 from print_handler import PrintHandler
 from project_manager import ProjectManager
+from shape_generator import ShapeGenerator
 from stamp_manager import StampManagerDialog
 from storage import StorageManager
 
@@ -124,6 +125,7 @@ class MainWindow(QMainWindow):
 
         # UI部品の組み立て（ui_builder.py へ委譲）
         ui_builder.setup_ui(self)
+        self.update_stamp_preview()
 
     # --- 各種アクションハンドラ ---
     def group_items(self):
@@ -151,7 +153,13 @@ class MainWindow(QMainWindow):
                 self.log_cmd(f"自動バックアップ作成: {path}")
 
     def on_selection_changed(self):
-        for item in self.scene.selectedItems():
+        try:
+            selected = self.scene.selectedItems()
+        except RuntimeError:
+            # ページクリア時や破棄時にC++オブジェクトが無効化されている場合は無視
+            return
+
+        for item in selected:
             if hasattr(self, "img_ratio_spin"):
                 self.img_ratio_spin.blockSignals(True)
                 val = (
@@ -252,6 +260,54 @@ class MainWindow(QMainWindow):
             self.text_color_btn.setStyleSheet(f"color: {c.name()};")
             self.on_style_changed()
 
+    def choose_marker_color(self):
+        c = QColorDialog.getColor(self.scene.marker_color, self, "マーカー色の選択")
+        if c.isValid():
+            self.scene.marker_color = c
+            self.marker_color_btn.setStyleSheet(f"color: {c.name()};")
+            self.on_style_changed()
+
+    def choose_stamp_text_color(self):
+        c = QColorDialog.getColor(self.scene.text_color, self, "スタンプ文字色の選択")
+        if c.isValid():
+            self.scene.text_color = c
+            self.stamp_text_color_btn.setStyleSheet(f"color: {c.name()};")
+            self.on_style_changed()
+
+    def choose_stamp_border_color(self):
+        c = QColorDialog.getColor(self.scene.stamp_border_color, self, "スタンプ枠色の選択")
+        if c.isValid():
+            self.scene.stamp_border_color = c
+            self.stamp_border_color_btn.setStyleSheet(f"color: {c.name()};")
+            self.on_style_changed()
+
+    def on_stamp_preset_changed(self):
+        preset = self.stamp_preset_combo.currentText()
+        if preset != "直接入力...":
+            self.stamp_text_input.setText(preset)
+        self.on_style_changed()
+
+    def update_stamp_preview(self):
+        """スタンプ設定変更時にパネル内のプレビュー画像を更新"""
+        if not hasattr(self, "stamp_preview_label"):
+            return
+        pixmap = ShapeGenerator.generate_stamp_pixmap(
+            self.scene.stamp_type,
+            self.scene.text_color,
+            self.scene.stamp_border_color,
+            self.scene.font_family,
+            self.scene.text_size,
+            self.scene.stamp_border_shape,
+            self.scene.stamp_border_width,
+            self.scene.stamp_border_style
+        )
+        scaled_pixmap = pixmap.scaled(
+            self.stamp_preview_label.size(),
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation
+        )
+        self.stamp_preview_label.setPixmap(scaled_pixmap)
+
     # --- スタイル変更時の全プロパティ同期処理 ---
     def on_style_changed(self):
         # 1. テキストプロパティ
@@ -264,11 +320,25 @@ class MainWindow(QMainWindow):
         self.scene.pen_width = self.pen_width_spin.value()
         self.scene.pen_style = self.pen_style_combo.currentText()
 
-        # 3. スナップ角度
+        # 3. マーカープロパティ
+        if hasattr(self, "marker_width_spin"):
+            self.scene.marker_width = self.marker_width_spin.value()
+        if hasattr(self, "marker_alpha_spin"):
+            self.scene.marker_alpha = self.marker_alpha_spin.value()
+
+        # 4. スタンププロパティ
+        if hasattr(self, "stamp_text_input"):
+            self.scene.stamp_type = self.stamp_text_input.text()
+            self.scene.stamp_border_shape = self.stamp_border_shape_combo.currentText()
+            self.scene.stamp_border_style = self.stamp_border_style_combo.currentText()  # 線種同期
+            self.scene.stamp_border_width = self.stamp_border_width_spin.value()
+            self.update_stamp_preview()
+
+        # 5. スナップ角度
         snap_map = [0, 15, 45, 90]
         self.scene.snap_angle = snap_map[self.snap_combo.currentIndex()]
 
-        # 4. 矢印＆引き出し線プロパティ
+        # 6. 矢印＆引き出し線プロパティ
         self.scene.arrow_size = self.arrow_size_spin.value()
         shape_map = ["none", "open", "filled", "dot", "tick"]
         self.scene.start_arrow_shape = shape_map[
@@ -278,10 +348,10 @@ class MainWindow(QMainWindow):
             self.end_arrow_combo.currentIndex()
         ]
 
-        # 5. 多角形プロパティ
+        # 7. 多角形プロパティ
         self.scene.polygon_sides = self.poly_sides_spin.value()
 
-        # 6. ハッチングプロパティ
+        # 8. ハッチングプロパティ
         self.scene.hatch_enabled = self.hatch_check.isChecked()
         hp_map = [
             "SINGLE", "CROSS", "DOTS", "SOLID", "HORIZ", "VERT", "SAND", "BRICK"
@@ -290,7 +360,7 @@ class MainWindow(QMainWindow):
         self.scene.hatch_angle = self.hatch_angle_spin.value()
         self.scene.hatch_spacing = self.hatch_spacing_spin.value()
 
-        # 7. 雲マークプロパティ
+        # 9. 雲マークプロパティ
         self.scene.cloud_arc_length = self.cloud_arc_spin.value()
         self.scene.cloud_invert = self.cloud_invert_chk.isChecked()
 
@@ -299,6 +369,11 @@ class MainWindow(QMainWindow):
 
     def on_snap_toggled(self, checked):
         self.scene.snap_manager.enabled = checked
+
+    def on_guide_toggled(self, checked):
+        self.scene.snap_manager.show_guides = checked
+        if not checked:
+            self.scene.snap_manager.clear_guides()
 
     def set_drawing_mode(self, mode):
         self.scene.set_mode(mode)

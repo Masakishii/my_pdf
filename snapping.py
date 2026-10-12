@@ -11,7 +11,8 @@ class SnapManager:
         self.scene = scene
         self.snap_radius = 12  # 吸着感度（ピクセル）
         self.guide_lines = []
-        self.enabled = True
+        self.enabled = True       # 位置スナップ自体の有効/無効
+        self.show_guides = True   # ガイド線（ピンク点線）表示の有効/無効
 
     def clear_guides(self):
         """表示中の補助線（ピンク点線）を消去"""
@@ -37,7 +38,6 @@ class SnapManager:
             candidate_points.extend(poly_points)
 
         for item in self.scene.items():
-            # 背景PDFやガイド線自体、非表示要素は対象外
             if (
                 item.zValue() == -1
                 or getattr(item, "_is_guide", False)
@@ -55,7 +55,6 @@ class SnapManager:
             br = rect.bottomRight()
             center = rect.center()
 
-            # 中点（上下左右）
             top_mid = QPointF(center.x(), rect.top())
             bot_mid = QPointF(center.x(), rect.bottom())
             left_mid = QPointF(rect.left(), center.y())
@@ -99,7 +98,9 @@ class SnapManager:
         return best_snap
 
     def _draw_guide(self, p1, p2):
-        """ガイド線（マゼンタ色の破線）を描画"""
+        """ガイド線（マゼンタ色の破線）を描画（show_guides が True の場合のみ）"""
+        if not self.show_guides:
+            return
         line = QGraphicsLineItem(QLineF(p1, p2))
         pen = QPen(QColor(255, 0, 150, 200), 1, Qt.DashLine)
         line.setPen(pen)
